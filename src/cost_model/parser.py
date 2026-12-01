@@ -18,6 +18,20 @@ class GraphValidationError(ValueError):
     """Raised when a graph violates the input schema or inference rules."""
 
 
+def _decode_json(text: str, *, label: str) -> Any:
+    prefix = "invalid JSON" if label == "graph" else f"invalid {label} JSON"
+    try:
+        return json.loads(text)
+    except JSONDecodeError as exc:
+        raise GraphValidationError(
+            f"{prefix}: {exc.msg} at line {exc.lineno} column {exc.colno}"
+        ) from exc
+    except ValueError as exc:
+        raise GraphValidationError(f"{prefix}: numeric value exceeds decoder limits") from exc
+    except RecursionError as exc:
+        raise GraphValidationError(f"{prefix}: nesting exceeds decoder limits") from exc
+
+
 def _require_mapping(value: object, label: str) -> Mapping[str, Any]:
     if not isinstance(value, Mapping):
         raise GraphValidationError(f"{label} must be an object")
@@ -206,11 +220,9 @@ def load_graph(path: str | Path) -> Graph:
     graph_path = Path(path)
     try:
         text = graph_path.read_text(encoding="utf-8")
-        payload = json.loads(text)
     except OSError as exc:
         raise GraphValidationError(f"could not read graph {graph_path}: {exc}") from exc
-    except JSONDecodeError as exc:
-        raise GraphValidationError(f"invalid JSON: {exc.msg} at line {exc.lineno} column {exc.colno}") from exc
+    payload = _decode_json(text, label="graph")
     if not isinstance(payload, Mapping):
         raise GraphValidationError("graph JSON must contain an object")
     return parse_graph(payload)

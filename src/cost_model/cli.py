@@ -13,7 +13,7 @@ from typing import Any, Sequence
 from .estimator import estimate_graph
 from .lowering import compare_matmul_lowering_graph
 from .optimizer import optimize_graph
-from .parser import GraphValidationError, load_graph
+from .parser import GraphValidationError, _decode_json, load_graph
 
 
 def _load_benchmark_cases(
@@ -21,15 +21,12 @@ def _load_benchmark_cases(
 ) -> list[tuple[str | None, str, Path]]:
     """Load benchmark case names and graph paths from a JSON array."""
     try:
-        payload = json.loads(benchmark_path.read_text(encoding="utf-8"))
+        text = benchmark_path.read_text(encoding="utf-8")
     except OSError as exc:
         raise GraphValidationError(
             f"could not read benchmark {benchmark_path}: {exc}"
         ) from exc
-    except json.JSONDecodeError as exc:
-        raise GraphValidationError(
-            f"invalid benchmark JSON: {exc.msg} at line {exc.lineno} column {exc.colno}"
-        ) from exc
+    payload = _decode_json(text, label="benchmark")
 
     if not isinstance(payload, list):
         raise GraphValidationError("benchmark JSON must contain an array")
@@ -180,15 +177,12 @@ def _parse_budget_metrics(value: object, label: str) -> dict[str, int | float]:
 
 def _load_budget(budget_path: Path) -> dict[str, Any]:
     try:
-        payload = json.loads(budget_path.read_text(encoding="utf-8"))
+        text = budget_path.read_text(encoding="utf-8")
     except OSError as exc:
         raise GraphValidationError(
             f"invalid budget {budget_path}: could not read file: {exc}"
         ) from exc
-    except json.JSONDecodeError as exc:
-        raise GraphValidationError(
-            f"invalid budget JSON: {exc.msg} at line {exc.lineno} column {exc.colno}"
-        ) from exc
+    payload = _decode_json(text, label="budget")
 
     if not isinstance(payload, Mapping):
         raise GraphValidationError("invalid budget must contain an object")

@@ -114,6 +114,13 @@ Supported operations: `matmul`, `add`, `mul`, `relu`. Supported dtypes:
 - [Privacy guidance](docs/privacy.md): private inputs, generated reports and the
   narrow scope of `--omit-paths`
 
+### JSON decoder errors
+
+If decoding a graph, benchmark manifest, or budget exceeds Python's integer
+digit or nesting limits, the CLI exits with status `2`, empty stdout, and a
+single `error:` diagnostic on stderr instead of a traceback. For graph files,
+`load_graph()` raises `GraphValidationError`.
+
 ## Design and scope
 
 | Layer | Responsibility |
