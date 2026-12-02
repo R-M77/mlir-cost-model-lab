@@ -16,16 +16,17 @@ Compiler and kernel decisions often need a quick first-order answer to questions
 
 ## Architecture
 
-The package under `src/cost_model` is split into six small layers:
+The package under `src/cost_model` is split into small layers:
 
 - `models.py` — frozen tensor, operation, and graph dataclasses (graph maps remain mutable).
 - `parser.py` — JSON schema validation, value lookup, and static shape inference.
 - `estimator.py` — FLOP, byte-traffic, arithmetic-intensity, roofline, and baseline fusion calculations.
 - `optimizer.py` — opt-in liveness-aware elementwise fusion planning and before/after reporting.
 - `lowering.py` — an opt-in, target-independent scalar matmul lowering exercise and cost comparison.
+- `mlir_emitter.py` — opt-in textual MLIR for one standalone `f32` matmul.
 - `cli.py` / `__main__.py` — stable `python -m cost_model` interface, batch benchmark mode, deterministic budget gate, and readable JSON output.
 
-The parser processes operations in source order, so an operation can only use an input or an earlier result. Elementwise `add` and `mul` use trailing-dimension broadcasting; `matmul` is rank-2 only. An optional validated target is carried with the graph. The estimator preserves operation order and emits JSON-friendly integer counts plus floating-point intensity and roofline values.
+The parser processes operations in source order, so an operation can only use an input or an earlier result. Elementwise `add` and `mul` use trailing-dimension broadcasting; `matmul` is rank-2 only in the reporting paths. An optional validated target is carried with the graph. The estimator preserves operation order and emits JSON-friendly integer counts plus floating-point intensity and roofline values.
 
 ## Quickstart
 
@@ -156,6 +157,27 @@ single-line `error: {...}` JSON diagnostic on stderr, and exits with status `2`.
 Without `--budget`, existing single-graph and batch commands and their JSON
 output are unchanged.
 
+## Matmul MLIR emission
+
+```bash
+PYTHONPATH=src python -m cost_model --emit-mlir examples/rank3_matmul.json
+```
+
+`--emit-mlir` takes one graph file, writes raw MLIR to stdout on success,
+and does not write a JSON report. The graph must contain one `matmul`, with
+only its operands as graph inputs and its result as the only graph output.
+Operands and result must use `f32` and static positive dimensions. The
+rank-2 form `[M, K] × [K, N] → [M, N]` emits `linalg.matmul`. The rank-3 form
+`[B, M, K] × [B, K, N] → [B, M, N]` emits `linalg.batch_matmul`; neither
+mixed ranks nor batch broadcasting are supported. Both forms zero-initialize
+the accumulation tensor and return the result from `@matmul`.
+
+This output mode cannot be combined with benchmark or JSON report options.
+Without `--emit-mlir`, matmul validation and reporting remain rank-2 only.
+The same emission is available through `emit_matmul_mlir(payload)` or
+`emit_matmul_mlir_graph(graph)` in Python. The emitter needs no MLIR install;
+it produces text, not executable code or a performance estimate.
+
 ## Matmul lowering exercise
 
 `--lower-matmul` and `compare_matmul_lowering(payload)` accept one graph containing
@@ -276,7 +298,8 @@ The legality scope is intentionally explicit: this IR has no side-effect, layout
 ## Limitations
 
 - Static, fully known positive dimensions only; no symbolic shapes or runtime shape guards.
-- `matmul` accepts rank-2 tensors and requires matching dtypes.
+- Reporting accepts rank-2 `matmul` tensors and requires matching dtypes. The
+  separate emission mode also accepts equal-batch rank-3 `f32` operands.
 - Elementwise broadcasting follows a small trailing-dimension rule; there is no layout or stride model.
 - Every operation has exactly one output, and operations are already topologically ordered.
 - Baseline byte traffic is logical tensor storage traffic, without cache, layout, transfer, or alias analysis. The tiled lowering separately assumes ideal global input reuse; it does not simulate a cache or prove that the reuse is feasible.

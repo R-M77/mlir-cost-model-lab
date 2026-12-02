@@ -70,6 +70,32 @@ tiles. Its bytes and roofline total therefore equal the high-level model;
 tile/lane choices change instruction-template counts. This does not establish
 cache feasibility, generated machine-code quality, or runtime gains.
 
+### Emit standalone matmul as MLIR
+
+```bash
+PYTHONPATH=src python -m cost_model --emit-mlir examples/rank3_matmul.json
+```
+
+This writes a raw MLIR module to stdout, including a zero-filled accumulator
+and `linalg.batch_matmul`. It accepts one standalone `f32` matmul with either
+two rank-2 operands (`linalg.matmul`) or two rank-3 operands of shapes
+`[B, M, K]` and `[B, K, N]`, producing `[B, M, N]`. Batch sizes must match
+exactly; broadcasting is not supported. The JSON analysis and `--lower-matmul`
+still support only rank-2 matmul. The emitter does not compile or run the MLIR.
+
+To verify the emitted batched matmul on a CPU, point `MLIR_LLVM19_BIN` to the
+absolute `bin` directory of a trusted LLVM 19 installation with working
+`mlir-opt` and `mlir-cpu-runner` executables:
+
+```bash
+MLIR_LLVM19_BIN=/path/to/llvm-19/bin python -m pytest -q tests/test_mlir_cpu_execution.py
+```
+
+The test checks all 16 results against independent Python dot products and
+confirms that two incorrect values are detected even when the sum is unchanged.
+It tests correctness, not performance. With `MLIR_LLVM19_BIN` unset, pytest
+skips the native cases; an explicitly configured but unusable toolchain fails.
+
 ## Run tests and regression gates
 
 The package has no runtime dependencies; pytest is a development extra.
@@ -130,6 +156,7 @@ single `error:` diagnostic on stderr instead of a traceback. For graph files,
 | `estimator.py` | Baseline costs, roofline estimates and local fusion hints |
 | `optimizer.py` | Liveness and legality-scoped fusion cost planning |
 | `lowering.py` | Scalar and tiled/vector matmul representations |
+| `mlir_emitter.py` | Opt-in textual MLIR for standalone `f32` matmul |
 | `cli.py` | Single/batch reports, selection, budget gates and output controls |
 
 Static positive dimensions and topologically ordered, single-output operations

@@ -115,16 +115,30 @@ def _broadcast_shape(lhs: tuple[int, ...], rhs: tuple[int, ...]) -> tuple[int, .
     return tuple(reversed(result))
 
 
-def _infer_output(kind: str, inputs: tuple[Tensor, ...], output_name: str) -> Tensor:
+def _infer_matmul_shape(
+    lhs: tuple[int, ...], rhs: tuple[int, ...], *, allow_batched_matmul: bool
+) -> tuple[int, ...]:
+    rank = len(lhs)
+    if not allow_batched_matmul and (rank != 2 or len(rhs) != 2):
+        raise GraphValidationError("matmul requires two rank-2 tensors")
+    if rank not in (2, 3) or len(rhs) != rank:
+        raise GraphValidationError("matmul requires two rank-2 or two rank-3 tensors")
+    if lhs[-1] != rhs[-2]:
+        raise GraphValidationError("matmul dimensions do not align")
+    if rank == 3 and lhs[0] != rhs[0]:
+        raise GraphValidationError("rank-3 matmul requires equal batch dimensions")
+    return (*lhs[:-2], lhs[-2], rhs[-1])
+
+
+def _infer_output(
+    kind: str, inputs: tuple[Tensor, ...], output_name: str, *, allow_batched_matmul: bool
+) -> Tensor:
     if kind == "matmul":
         lhs, rhs = inputs
-        if len(lhs.shape) != 2 or len(rhs.shape) != 2:
-            raise GraphValidationError("matmul requires two rank-2 tensors")
-        if lhs.shape[1] != rhs.shape[0]:
-            raise GraphValidationError("matmul dimensions do not align")
+        shape = _infer_matmul_shape(lhs.shape, rhs.shape, allow_batched_matmul=allow_batched_matmul)
         if lhs.dtype != rhs.dtype:
             raise GraphValidationError("matmul inputs must have the same dtype")
-        return Tensor(output_name, (lhs.shape[0], rhs.shape[1]), lhs.dtype)
+        return Tensor(output_name, shape, lhs.dtype)
 
     if kind in {"add", "mul"}:
         lhs, rhs = inputs
@@ -143,6 +157,10 @@ def _infer_output(kind: str, inputs: tuple[Tensor, ...], output_name: str) -> Te
 
 def parse_graph(payload: Mapping[str, Any]) -> Graph:
     """Validate a JSON-compatible mapping and infer all operation outputs."""
+    return _parse_graph(payload, allow_batched_matmul=False)
+
+
+def _parse_graph(payload: Mapping[str, Any], *, allow_batched_matmul: bool) -> Graph:
     root = _require_mapping(payload, "graph")
     name = _require_nonempty_string(root.get("name"), "name")
     target = _parse_target(root.get("target"))
@@ -196,7 +214,9 @@ def parse_graph(payload: Mapping[str, Any]) -> Graph:
                 )
             input_tensors.append(values[input_name])
 
-        output_tensor = _infer_output(kind, tuple(input_tensors), output_name)
+        output_tensor = _infer_output(
+            kind, tuple(input_tensors), output_name, allow_batched_matmul=allow_batched_matmul
+        )
         values[output_name] = output_tensor
         produced_values.add(output_name)
         operations.append(Operation(op_name, kind, input_names, output_name))
@@ -217,6 +237,10 @@ def parse_graph(payload: Mapping[str, Any]) -> Graph:
 
 def load_graph(path: str | Path) -> Graph:
     """Read and validate one graph JSON file."""
+    return parse_graph(_load_graph_payload(path))
+
+
+def _load_graph_payload(path: str | Path) -> Mapping[str, Any]:
     graph_path = Path(path)
     try:
         text = graph_path.read_text(encoding="utf-8")
@@ -225,4 +249,4 @@ def load_graph(path: str | Path) -> Graph:
     payload = _decode_json(text, label="graph")
     if not isinstance(payload, Mapping):
         raise GraphValidationError("graph JSON must contain an object")
-    return parse_graph(payload)
+    return payload
