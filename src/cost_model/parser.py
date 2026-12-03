@@ -118,14 +118,16 @@ def _broadcast_shape(lhs: tuple[int, ...], rhs: tuple[int, ...]) -> tuple[int, .
 def _infer_matmul_shape(
     lhs: tuple[int, ...], rhs: tuple[int, ...], *, allow_batched_matmul: bool
 ) -> tuple[int, ...]:
-    rank = len(lhs)
-    if not allow_batched_matmul and (rank != 2 or len(rhs) != 2):
+    ranks = (len(lhs), len(rhs))
+    if not allow_batched_matmul and ranks != (2, 2):
         raise GraphValidationError("matmul requires two rank-2 tensors")
-    if rank not in (2, 3) or len(rhs) != rank:
-        raise GraphValidationError("matmul requires two rank-2 or two rank-3 tensors")
+    if ranks not in ((2, 2), (3, 3), (3, 2)):
+        raise GraphValidationError(
+            "matmul requires two rank-2 tensors, two rank-3 tensors, or a rank-3 lhs and rank-2 rhs"
+        )
     if lhs[-1] != rhs[-2]:
         raise GraphValidationError("matmul dimensions do not align")
-    if rank == 3 and lhs[0] != rhs[0]:
+    if ranks == (3, 3) and lhs[0] != rhs[0]:
         raise GraphValidationError("rank-3 matmul requires equal batch dimensions")
     return (*lhs[:-2], lhs[-2], rhs[-1])
 

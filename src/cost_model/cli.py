@@ -387,7 +387,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--emit-mlir",
         action="store_true",
-        help="emit MLIR for one standalone rank-2 or equal-batch rank-3 f32 matmul",
+        help=(
+            "emit MLIR for one static f32 matmul "
+            "(rank-2, equal-batch rank-3, or shared rank-2 RHS)"
+        ),
     )
     parser.add_argument(
         "--lowering-mode",

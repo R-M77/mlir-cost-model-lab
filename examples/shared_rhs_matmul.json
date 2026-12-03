@@ -1,0 +1,16 @@
+{
+  "name": "shared_rhs_matmul",
+  "inputs": {
+    "lhs": {"shape": [2, 2, 3], "dtype": "f32"},
+    "rhs": {"shape": [3, 4], "dtype": "f32"}
+  },
+  "ops": [
+    {
+      "name": "matmul",
+      "op": "matmul",
+      "inputs": ["lhs", "rhs"],
+      "outputs": ["output"]
+    }
+  ],
+  "outputs": ["output"]
+}

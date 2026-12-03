@@ -161,22 +161,38 @@ output are unchanged.
 
 ```bash
 PYTHONPATH=src python -m cost_model --emit-mlir examples/rank3_matmul.json
+PYTHONPATH=src python -m cost_model --emit-mlir examples/shared_rhs_matmul.json
 ```
 
 `--emit-mlir` takes one graph file, writes raw MLIR to stdout on success,
 and does not write a JSON report. The graph must contain one `matmul`, with
 only its operands as graph inputs and its result as the only graph output.
 Operands and result must use `f32` and static positive dimensions. The
-rank-2 form `[M, K] × [K, N] → [M, N]` emits `linalg.matmul`. The rank-3 form
-`[B, M, K] × [B, K, N] → [B, M, N]` emits `linalg.batch_matmul`; neither
-mixed ranks nor batch broadcasting are supported. Both forms zero-initialize
-the accumulation tensor and return the result from `@matmul`.
+supported forms are:
+
+| Operands → result | MLIR operation |
+| --- | --- |
+| `[M, K] × [K, N] → [M, N]` | `linalg.matmul` |
+| `[B, M, K] × [B, K, N] → [B, M, N]` | `linalg.batch_matmul` |
+| `[B, M, K] × [K, N] → [B, M, N]` | `linalg.generic` |
+
+In the shared-RHS form, loops over batch, row, and column are parallel and the
+`K` loop reduces. The RHS is indexed only by `K` and column, so no rank-3 RHS
+is materialized. A rank-2 LHS with a rank-3 RHS is not supported, nor is
+broadcasting between rank-3 operands (including a singleton batch against a
+larger batch). All forms zero-initialize the accumulator and return the result
+from `@matmul`.
 
 This output mode cannot be combined with benchmark or JSON report options.
-Without `--emit-mlir`, matmul validation and reporting remain rank-2 only.
+JSON analysis and the counted `--lower-matmul` exercise remain rank-2 only.
 The same emission is available through `emit_matmul_mlir(payload)` or
 `emit_matmul_mlir_graph(graph)` in Python. The emitter needs no MLIR install;
 it produces text, not executable code or a performance estimate.
+
+The opt-in LLVM 19 CPU test checks all 16 outputs of each batched example
+against independent Python dot products. Changing two expected values without
+changing their sum must produce exactly two mismatches for each form. See the
+[README](../README.md#emit-standalone-matmul-as-mlir) for how to run the test.
 
 ## Matmul lowering exercise
 
@@ -299,7 +315,8 @@ The legality scope is intentionally explicit: this IR has no side-effect, layout
 
 - Static, fully known positive dimensions only; no symbolic shapes or runtime shape guards.
 - Reporting accepts rank-2 `matmul` tensors and requires matching dtypes. The
-  separate emission mode also accepts equal-batch rank-3 `f32` operands.
+  separate `f32` emission mode also accepts equal-batch rank-3 operands and
+  rank-3 LHS with a shared rank-2 RHS.
 - Elementwise broadcasting follows a small trailing-dimension rule; there is no layout or stride model.
 - Every operation has exactly one output, and operations are already topologically ordered.
 - Baseline byte traffic is logical tensor storage traffic, without cache, layout, transfer, or alias analysis. The tiled lowering separately assumes ideal global input reuse; it does not simulate a cache or prove that the reuse is feasible.

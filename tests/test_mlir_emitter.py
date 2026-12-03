@@ -19,6 +19,7 @@ from cost_model import (
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 RANK3_FIXTURE = REPO_ROOT / "examples" / "rank3_matmul.json"
+SHARED_RHS_FIXTURE = REPO_ROOT / "examples" / "shared_rhs_matmul.json"
 
 
 def _run_cli(*args: str | Path) -> subprocess.CompletedProcess[str]:
@@ -31,6 +32,13 @@ def _run_cli(*args: str | Path) -> subprocess.CompletedProcess[str]:
         check=False,
         timeout=10,
     )
+
+
+def test_cli_help_mentions_shared_rank_two_rhs() -> None:
+    result = _run_cli("--help")
+
+    assert result.returncode == 0, result.stderr
+    assert "shared rank-2 RHS" in " ".join(result.stdout.split())
 
 
 def test_cli_emits_exact_mlir_for_equal_batch_matmul() -> None:
@@ -50,8 +58,42 @@ def test_cli_emits_exact_mlir_for_equal_batch_matmul() -> None:
 """
 
 
+def test_cli_emits_exact_mlir_for_shared_rhs_matmul() -> None:
+    result = _run_cli("--emit-mlir", SHARED_RHS_FIXTURE)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    assert result.stdout == """module {
+  func.func @matmul(%lhs: tensor<2x2x3xf32>, %rhs: tensor<3x4xf32>) -> tensor<2x2x4xf32> {
+    %init = tensor.empty() : tensor<2x2x4xf32>
+    %zero = arith.constant 0.0 : f32
+    %zeroed = linalg.fill ins(%zero : f32) outs(%init : tensor<2x2x4xf32>) -> tensor<2x2x4xf32>
+    %result = linalg.generic {
+      indexing_maps = [affine_map<(b, m, n, k) -> (b, m, k)>, affine_map<(b, m, n, k) -> (k, n)>, affine_map<(b, m, n, k) -> (b, m, n)>],
+      iterator_types = ["parallel", "parallel", "parallel", "reduction"]
+    } ins(%lhs, %rhs : tensor<2x2x3xf32>, tensor<3x4xf32>) outs(%zeroed : tensor<2x2x4xf32>) {
+    ^bb0(%a: f32, %b: f32, %acc: f32):
+      %product = arith.mulf %a, %b : f32
+      %sum = arith.addf %acc, %product : f32
+      linalg.yield %sum : f32
+    } -> tensor<2x2x4xf32>
+    return %result : tensor<2x2x4xf32>
+  }
+}
+"""
+
+
 def test_analysis_still_rejects_batched_matmul() -> None:
     result = _run_cli(RANK3_FIXTURE)
+
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert result.stderr == "error: matmul requires two rank-2 tensors\n"
+
+
+@pytest.mark.parametrize("args", [(), ("--lower-matmul",)], ids=["analysis", "lowering"])
+def test_reports_still_reject_shared_rhs_matmul(args: tuple[str, ...]) -> None:
+    result = _run_cli(*args, SHARED_RHS_FIXTURE)
 
     assert result.returncode == 2
     assert result.stdout == ""
@@ -94,10 +136,10 @@ def test_cli_emission_requires_a_single_graph() -> None:
     assert "--emit-mlir requires a single graph path" in result.stderr
 
 
-@pytest.mark.parametrize("operand", ["lhs", "rhs"])
-def test_cli_rejects_singleton_batch_broadcast(tmp_path: Path, operand: str) -> None:
+@pytest.mark.parametrize(("operand", "batch_size"), [("lhs", 1), ("rhs", 1), ("rhs", 3)])
+def test_cli_rejects_unequal_batches(tmp_path: Path, operand: str, batch_size: int) -> None:
     payload = json.loads(RANK3_FIXTURE.read_text(encoding="utf-8"))
-    payload["inputs"][operand]["shape"][0] = 1
+    payload["inputs"][operand]["shape"][0] = batch_size
     fixture = tmp_path / "broadcast.json"
     fixture.write_text(json.dumps(payload), encoding="utf-8")
 
@@ -108,11 +150,22 @@ def test_cli_rejects_singleton_batch_broadcast(tmp_path: Path, operand: str) -> 
     assert result.stderr == "error: rank-3 matmul requires equal batch dimensions\n"
 
 
-@pytest.mark.parametrize("shape", [(1, 2, 4), (2, 3, 4), (2, 2, 5), (2, 4)])
-def test_emitter_rejects_inexact_batched_result_shape(shape: tuple[int, ...]) -> None:
+@pytest.mark.parametrize(
+    ("rhs_shape", "shape"),
+    [
+        ((2, 3, 4), (1, 2, 4)),
+        ((2, 3, 4), (2, 3, 4)),
+        ((2, 3, 4), (2, 2, 5)),
+        ((2, 3, 4), (2, 4)),
+        ((3, 4), (2, 4)),
+    ],
+)
+def test_emitter_rejects_inexact_batched_result_shape(
+    rhs_shape: tuple[int, ...], shape: tuple[int, ...]
+) -> None:
     inputs = {
         "lhs": Tensor("lhs", (2, 2, 3), "f32"),
-        "rhs": Tensor("rhs", (2, 3, 4), "f32"),
+        "rhs": Tensor("rhs", rhs_shape, "f32"),
     }
     graph = Graph(
         "batch",
@@ -127,17 +180,20 @@ def test_emitter_rejects_inexact_batched_result_shape(shape: tuple[int, ...]) ->
 
 
 @pytest.mark.parametrize(
-    ("rhs_shape", "message"),
+    ("lhs_shape", "rhs_shape", "message"),
     [
-        ([3, 4], "requires two rank-2 or two rank-3 tensors"),
-        ([2, 5, 4], "dimensions do not align"),
-        ([2, 3, 2**63], "requires positive signed 64-bit shape dimensions"),
+        ([2, 2, 3], [3], "a rank-3 lhs and rank-2 rhs"),
+        ([2, 3], [2, 3, 4], "a rank-3 lhs and rank-2 rhs"),
+        ([2, 2, 3], [2, 5, 4], "dimensions do not align"),
+        ([2, 2, 3], [5, 4], "dimensions do not align"),
+        ([2, 2, 3], [2, 3, 2**63], "requires positive signed 64-bit shape dimensions"),
     ],
 )
 def test_cli_rejects_unsupported_operand_shapes(
-    tmp_path: Path, rhs_shape: list[int], message: str
+    tmp_path: Path, lhs_shape: list[int], rhs_shape: list[int], message: str
 ) -> None:
     payload = json.loads(RANK3_FIXTURE.read_text(encoding="utf-8"))
+    payload["inputs"]["lhs"]["shape"] = lhs_shape
     payload["inputs"]["rhs"]["shape"] = rhs_shape
     fixture = tmp_path / "unsupported.json"
     fixture.write_text(json.dumps(payload), encoding="utf-8")
@@ -150,7 +206,7 @@ def test_cli_rejects_unsupported_operand_shapes(
 
 
 def test_emitter_rejects_non_f32_matmul() -> None:
-    payload = json.loads(RANK3_FIXTURE.read_text(encoding="utf-8"))
+    payload = json.loads(SHARED_RHS_FIXTURE.read_text(encoding="utf-8"))
     for tensor in payload["inputs"].values():
         tensor["dtype"] = "f16"
 

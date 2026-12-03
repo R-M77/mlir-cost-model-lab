@@ -74,16 +74,19 @@ cache feasibility, generated machine-code quality, or runtime gains.
 
 ```bash
 PYTHONPATH=src python -m cost_model --emit-mlir examples/rank3_matmul.json
+PYTHONPATH=src python -m cost_model --emit-mlir examples/shared_rhs_matmul.json
 ```
 
-This writes a raw MLIR module to stdout, including a zero-filled accumulator
-and `linalg.batch_matmul`. It accepts one standalone `f32` matmul with either
-two rank-2 operands (`linalg.matmul`) or two rank-3 operands of shapes
-`[B, M, K]` and `[B, K, N]`, producing `[B, M, N]`. Batch sizes must match
-exactly; broadcasting is not supported. The JSON analysis and `--lower-matmul`
-still support only rank-2 matmul. The emitter does not compile or run the MLIR.
+Each command writes a raw MLIR module to stdout with a zero-filled accumulator.
+The emitter accepts one standalone static `f32` matmul: two rank-2 operands
+(`linalg.matmul`), two rank-3 operands with equal batch sizes
+(`linalg.batch_matmul`), or `[B, M, K] × [K, N] → [B, M, N]`
+(`linalg.generic`, which uses the same rank-2 RHS for every batch without copying it).
+A rank-2 LHS with a rank-3 RHS and broadcasting between rank-3 operands are not
+supported. JSON analysis and `--lower-matmul` still accept only rank-2 matmul.
+The emitter does not compile or run the MLIR.
 
-To verify the emitted batched matmul on a CPU, point `MLIR_LLVM19_BIN` to the
+To verify both emitted batched forms on a CPU, point `MLIR_LLVM19_BIN` to the
 absolute `bin` directory of a trusted LLVM 19 installation with working
 `mlir-opt` and `mlir-cpu-runner` executables:
 
@@ -91,8 +94,8 @@ absolute `bin` directory of a trusted LLVM 19 installation with working
 MLIR_LLVM19_BIN=/path/to/llvm-19/bin python -m pytest -q tests/test_mlir_cpu_execution.py
 ```
 
-The test checks all 16 results against independent Python dot products and
-confirms that two incorrect values are detected even when the sum is unchanged.
+For each form the test checks all 16 results against independent Python dot
+products and detects two deliberately incorrect values even when the sum is unchanged.
 It tests correctness, not performance. With `MLIR_LLVM19_BIN` unset, pytest
 skips the native cases; an explicitly configured but unusable toolchain fails.
 

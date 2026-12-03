@@ -1,4 +1,4 @@
-"""Opt-in CPU execution of the MLIR emitted by the rank-3 demo CLI."""
+"""Opt-in CPU execution of the MLIR emitted for batched matmul."""
 
 from __future__ import annotations
 
@@ -33,7 +33,6 @@ RHS = (
     ((-3, 2, 1, 4), (0, 4, -2, -1), (5, -1, 2, 0)),
 )
 LHS_TYPE = "tensor<2x2x3xf32>"
-RHS_TYPE = "tensor<2x3x4xf32>"
 RESULT_TYPE = "tensor<2x2x4xf32>"
 
 
@@ -84,27 +83,35 @@ def _llvm19_tools(cwd: Path) -> tuple[Path, Path]:
     return opt, runner
 
 
-def _reference() -> list[int]:
+def _reference(shared_rhs: bool) -> list[int]:
+    rhs_batches = (RHS[0],) * len(LHS) if shared_rhs else RHS
     return [
         sum(lhs * rhs for lhs, rhs in zip(row, column, strict=True))
-        for left, right in zip(LHS, RHS, strict=True)
+        for left, right in zip(LHS, rhs_batches, strict=True)
         for row in left
         for column in zip(*right, strict=True)
     ]
 
 
-def _dense(values: tuple[tuple[tuple[int, ...], ...], ...]) -> str:
-    return json.dumps([[[float(value) for value in row] for row in batch] for batch in values])
+def _float_rows(matrix: tuple[tuple[int, ...], ...]) -> list[list[float]]:
+    return [[float(value) for value in row] for row in matrix]
 
 
-def _append_checker(emitted: str, expected: list[int]) -> str:
+def _append_checker(emitted: str, expected: list[int], *, shared_rhs: bool) -> str:
     # Insert a sibling function before the module's closing brace; leave @matmul untouched.
     assert emitted.endswith("\n}\n"), "expected a complete emitted MLIR module"
+    lhs = json.dumps([_float_rows(batch) for batch in LHS])
+    if shared_rhs:
+        rhs = json.dumps(_float_rows(RHS[0]))
+        rhs_type = "tensor<3x4xf32>"
+    else:
+        rhs = json.dumps([_float_rows(batch) for batch in RHS])
+        rhs_type = "tensor<2x3x4xf32>"
     lines = [
         "  func.func @main() -> i32 {",
-        f"    %lhs = arith.constant dense<{_dense(LHS)}> : {LHS_TYPE}",
-        f"    %rhs = arith.constant dense<{_dense(RHS)}> : {RHS_TYPE}",
-        f"    %actual = func.call @matmul(%lhs, %rhs) : ({LHS_TYPE}, {RHS_TYPE}) -> {RESULT_TYPE}",
+        f"    %lhs = arith.constant dense<{lhs}> : {LHS_TYPE}",
+        f"    %rhs = arith.constant dense<{rhs}> : {rhs_type}",
+        f"    %actual = func.call @matmul(%lhs, %rhs) : ({LHS_TYPE}, {rhs_type}) -> {RESULT_TYPE}",
         "    %count0 = arith.constant 0 : i32",
         *(f"    %i{i} = arith.constant {i} : index" for i in range(4)),
     ]
@@ -128,24 +135,28 @@ def _append_checker(emitted: str, expected: list[int]) -> str:
     "expected_mismatches",
     [pytest.param(0, id="reference"), pytest.param(2, id="same-sum-wrong-oracle")],
 )
-def test_rank_three_matmul_cpu_execution(tmp_path: Path, expected_mismatches: int) -> None:
+@pytest.mark.parametrize("shared_rhs", [False, True], ids=["equal-batch", "shared-rhs"])
+def test_batched_matmul_cpu_execution(
+    tmp_path: Path, expected_mismatches: int, shared_rhs: bool
+) -> None:
     opt, runner = _llvm19_tools(tmp_path)
+    fixture = "shared_rhs_matmul.json" if shared_rhs else "rank3_matmul.json"
     emitted = _run(
         [
             sys.executable, "-m", "cost_model", "--emit-mlir",
-            REPO_ROOT / "examples" / "rank3_matmul.json",
+            REPO_ROOT / "examples" / fixture,
         ],
         cwd=tmp_path,
         env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")},
     )
-    expected = _reference()
+    expected = _reference(shared_rhs)
     assert len(expected) == 16
     if expected_mismatches:
         original_sum = sum(expected)
         expected[0] += 1
         expected[-1] -= 1
         assert sum(expected) == original_sum
-    checked_mlir = _append_checker(emitted, expected)
+    checked_mlir = _append_checker(emitted, expected, shared_rhs=shared_rhs)
     lowered = _run([opt, *LOWERING_PASSES], cwd=tmp_path, stdin=checked_mlir)
     result = _run([runner, "-e", "main", "--entry-point-result=i32"], cwd=tmp_path, stdin=lowered)
     # The runner prints the entry point's result; its process exit status is separate.

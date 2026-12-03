@@ -18,7 +18,7 @@ def _tensor_type(tensor: Tensor) -> str:
 
 
 def emit_matmul_mlir_graph(graph: Graph) -> str:
-    """Emit MLIR for one standalone rank-2 or equal-batch rank-3 f32 matmul."""
+    """Emit one standalone f32 matmul: rank-2, equal-batch, or shared RHS."""
     if len(graph.operations) != 1 or graph.operations[0].kind != "matmul":
         raise MatmulMlirEmissionError("matmul MLIR emission requires exactly one matmul operation")
     (operation,) = graph.operations
@@ -61,19 +61,34 @@ def emit_matmul_mlir_graph(graph: Graph) -> str:
         raise MatmulMlirEmissionError("matmul MLIR emission requires the inferred matmul result shape")
 
     lhs_type, rhs_type, output_type = map(_tensor_type, (lhs, rhs, output))
-    linalg_op = "linalg.matmul" if len(lhs.shape) == 2 else "linalg.batch_matmul"
     rhs_ssa = "%lhs" if lhs_name == rhs_name else "%rhs"
     arguments = f"%lhs: {lhs_type}"
     if lhs_name != rhs_name:
         arguments += f", {rhs_ssa}: {rhs_type}"
+    operands = f"ins(%lhs, {rhs_ssa} : {lhs_type}, {rhs_type}) outs(%zeroed : {output_type})"
+    if len(lhs.shape) == 3 and len(rhs.shape) == 2:
+        contraction = (
+            "linalg.generic {\n"
+            "      indexing_maps = [affine_map<(b, m, n, k) -> (b, m, k)>, "
+            "affine_map<(b, m, n, k) -> (k, n)>, affine_map<(b, m, n, k) -> (b, m, n)>],\n"
+            '      iterator_types = ["parallel", "parallel", "parallel", "reduction"]\n'
+            f"    }} {operands} {{\n"
+            "    ^bb0(%a: f32, %b: f32, %acc: f32):\n"
+            "      %product = arith.mulf %a, %b : f32\n"
+            "      %sum = arith.addf %acc, %product : f32\n"
+            "      linalg.yield %sum : f32\n"
+            "    }"
+        )
+    else:
+        linalg_op = "linalg.matmul" if len(lhs.shape) == 2 else "linalg.batch_matmul"
+        contraction = f"{linalg_op} {operands}"
     return (
         "module {\n"
         f"  func.func @matmul({arguments}) -> {output_type} {{\n"
         f"    %init = tensor.empty() : {output_type}\n"
         "    %zero = arith.constant 0.0 : f32\n"
         f"    %zeroed = linalg.fill ins(%zero : f32) outs(%init : {output_type}) -> {output_type}\n"
-        f"    %result = {linalg_op} ins(%lhs, {rhs_ssa} : {lhs_type}, {rhs_type}) "
-        f"outs(%zeroed : {output_type}) -> {output_type}\n"
+        f"    %result = {contraction} -> {output_type}\n"
         f"    return %result : {output_type}\n"
         "  }\n"
         "}\n"
