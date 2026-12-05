@@ -167,32 +167,42 @@ PYTHONPATH=src python -m cost_model --emit-mlir examples/shared_rhs_matmul.json
 `--emit-mlir` takes one graph file, writes raw MLIR to stdout on success,
 and does not write a JSON report. The graph must contain one `matmul`, with
 only its operands as graph inputs and its result as the only graph output.
-Operands and result must use `f32` and static positive dimensions. The
-supported forms are:
+Operands and result must use `f32` and static positive signed 64-bit dimensions.
+The supported forms are:
 
 | Operands → result | MLIR operation |
 | --- | --- |
 | `[M, K] × [K, N] → [M, N]` | `linalg.matmul` |
 | `[B, M, K] × [B, K, N] → [B, M, N]` | `linalg.batch_matmul` |
-| `[B, M, K] × [K, N] → [B, M, N]` | `linalg.generic` |
+| `[B, M, K] × [K, N] → [B, M, N]` | `linalg.generic` by default; `linalg.matmul` with `--flatten-shared-rhs` |
 
-In the shared-RHS form, loops over batch, row, and column are parallel and the
-`K` loop reduces. The RHS is indexed only by `K` and column, so no rank-3 RHS
-is materialized. A rank-2 LHS with a rank-3 RHS is not supported, nor is
-broadcasting between rank-3 operands (including a singleton batch against a
-larger batch). All forms zero-initialize the accumulator and return the result
-from `@matmul`.
+In the default shared-RHS form, loops over batch, row, and column are parallel
+and the `K` loop reduces. The RHS is indexed only by `K` and column. A rank-2
+LHS with a rank-3 RHS is not supported, nor is broadcasting between rank-3
+operands (including a singleton batch against a larger batch). All forms
+zero-initialize the accumulator and return the result from `@matmul`.
+
+`--flatten-shared-rhs` requires `--emit-mlir` and is only for
+`[B, M, K] × [K, N] → [B, M, N]`. It uses `tensor.collapse_shape` on the LHS
+to combine batch and row in that order, computes `[B*M, N]` with one named
+`linalg.matmul`, and restores `[B, M, N]` with `tensor.expand_shape`. The
+`@matmul` signature is unchanged. Neither shared-RHS form introduces a
+rank-3 RHS tensor in the emitted IR. If the flag is used outside that scope
+or `B*M` does not fit in a positive signed 64-bit dimension, the CLI exits
+with status `2`, a diagnostic on stderr, and empty stdout.
 
 This output mode cannot be combined with benchmark or JSON report options.
 JSON analysis and the counted `--lower-matmul` exercise remain rank-2 only.
 The same emission is available through `emit_matmul_mlir(payload)` or
-`emit_matmul_mlir_graph(graph)` in Python. The emitter needs no MLIR install;
-it produces text, not executable code or a performance estimate.
+`emit_matmul_mlir_graph(graph)` in Python. Both accept the keyword-only
+`flatten_shared_rhs=True`; the default is `False`. The emitter needs no MLIR
+install; it produces text, not executable code or a performance estimate.
 
-The opt-in LLVM 19 CPU test checks all 16 outputs of each batched example
-against independent Python dot products. Changing two expected values without
-changing their sum must produce exactly two mismatches for each form. See the
-[README](../README.md#emit-standalone-matmul-as-mlir) for how to run the test.
+The opt-in LLVM 19 CPU test checks all 16 outputs for equal-batch matmul and
+both shared-RHS forms against independent Python dot products. Changing two
+expected values without changing their sum must produce exactly two mismatches
+for each form. See the [README](../README.md#emit-standalone-matmul-as-mlir) for
+how to run the test.
 
 ## Matmul lowering exercise
 

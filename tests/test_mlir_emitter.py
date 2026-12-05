@@ -83,6 +83,25 @@ def test_cli_emits_exact_mlir_for_shared_rhs_matmul() -> None:
 """
 
 
+def test_cli_emits_exact_mlir_for_flattened_shared_rhs_matmul() -> None:
+    result = _run_cli("--emit-mlir", "--flatten-shared-rhs", SHARED_RHS_FIXTURE)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    assert result.stdout == """module {
+  func.func @matmul(%lhs: tensor<2x2x3xf32>, %rhs: tensor<3x4xf32>) -> tensor<2x2x4xf32> {
+    %flat_lhs = tensor.collapse_shape %lhs [[0, 1], [2]] : tensor<2x2x3xf32> into tensor<4x3xf32>
+    %init = tensor.empty() : tensor<4x4xf32>
+    %zero = arith.constant 0.0 : f32
+    %zeroed = linalg.fill ins(%zero : f32) outs(%init : tensor<4x4xf32>) -> tensor<4x4xf32>
+    %flat_result = linalg.matmul ins(%flat_lhs, %rhs : tensor<4x3xf32>, tensor<3x4xf32>) outs(%zeroed : tensor<4x4xf32>) -> tensor<4x4xf32>
+    %result = tensor.expand_shape %flat_result [[0, 1], [2]] output_shape [2, 2, 4] : tensor<4x4xf32> into tensor<2x2x4xf32>
+    return %result : tensor<2x2x4xf32>
+  }
+}
+"""
+
+
 def test_analysis_still_rejects_batched_matmul() -> None:
     result = _run_cli(RANK3_FIXTURE)
 
@@ -108,6 +127,33 @@ def test_cli_emits_rank_two_matmul() -> None:
     assert "return %result : tensor<2x4xf32>" in result.stdout
 
 
+@pytest.mark.parametrize(
+    "fixture", ["examples/matmul_lowering.json", RANK3_FIXTURE], ids=["rank-2", "equal-batch"]
+)
+def test_cli_flattening_rejects_other_matmul_shapes(fixture: str | Path) -> None:
+    result = _run_cli("--emit-mlir", "--flatten-shared-rhs", fixture)
+
+    assert result.returncode == 2, result.stdout
+    assert result.stdout == ""
+    assert result.stderr == (
+        "error: flattening requires a rank-3 LHS and a shared rank-2 RHS\n"
+    )
+
+
+def test_cli_flattening_rejects_first_out_of_range_row_count(tmp_path: Path) -> None:
+    payload = json.loads(SHARED_RHS_FIXTURE.read_text(encoding="utf-8"))
+    # Each original dimension fits in signed i64, but B*M is exactly 2**63.
+    payload["inputs"]["lhs"]["shape"] = [2**62, 2, 3]
+    fixture = tmp_path / "flatten-overflow.json"
+    fixture.write_text(json.dumps(payload), encoding="utf-8")
+
+    result = _run_cli("--emit-mlir", "--flatten-shared-rhs", fixture)
+
+    assert result.returncode == 2, result.stdout
+    assert result.stdout == ""
+    assert result.stderr == "error: flattened B*M must be a positive signed 64-bit shape dimension\n"
+
+
 def test_emitter_reuses_one_argument_for_a_repeated_operand() -> None:
     payload = json.loads(RANK3_FIXTURE.read_text(encoding="utf-8"))
     payload["inputs"] = {"lhs": {"shape": [2, 3, 3], "dtype": "f32"}}
@@ -117,6 +163,25 @@ def test_emitter_reuses_one_argument_for_a_repeated_operand() -> None:
 
     assert "@matmul(%lhs: tensor<2x3x3xf32>) -> tensor<2x3x3xf32>" in module
     assert "linalg.batch_matmul ins(%lhs, %lhs :" in module
+
+
+def test_graph_emitter_flattens_and_restores_batch_then_row() -> None:
+    inputs = {
+        "lhs": Tensor("lhs", (3, 2, 5), "f32"),
+        "rhs": Tensor("rhs", (5, 4), "f32"),
+    }
+    graph = Graph(
+        "shared_rhs",
+        inputs,
+        (Operation("matmul", "matmul", ("lhs", "rhs"), "output"),),
+        ("output",),
+        {**inputs, "output": Tensor("output", (3, 2, 4), "f32")},
+    )
+
+    module = emit_matmul_mlir_graph(graph, flatten_shared_rhs=True)
+
+    assert "[[0, 1], [2]] : tensor<3x2x5xf32> into tensor<6x5xf32>" in module
+    assert "output_shape [3, 2, 4] : tensor<6x4xf32> into tensor<3x2x4xf32>" in module
 
 
 @pytest.mark.parametrize("option", ["--compact", "--optimize", "--lower-matmul"])
@@ -136,6 +201,19 @@ def test_cli_emission_requires_a_single_graph() -> None:
     assert "--emit-mlir requires a single graph path" in result.stderr
 
 
+@pytest.mark.parametrize(
+    "args",
+    [("examples/matmul_lowering.json",), ("--benchmark", "benchmarks/target_bounds.json")],
+    ids=["graph", "benchmark"],
+)
+def test_cli_flattening_requires_mlir_emission(args: tuple[str, ...]) -> None:
+    result = _run_cli("--flatten-shared-rhs", *args)
+
+    assert result.returncode == 2, result.stdout
+    assert result.stdout == ""
+    assert "--flatten-shared-rhs requires --emit-mlir" in result.stderr
+
+
 @pytest.mark.parametrize(("operand", "batch_size"), [("lhs", 1), ("rhs", 1), ("rhs", 3)])
 def test_cli_rejects_unequal_batches(tmp_path: Path, operand: str, batch_size: int) -> None:
     payload = json.loads(RANK3_FIXTURE.read_text(encoding="utf-8"))
@@ -144,6 +222,19 @@ def test_cli_rejects_unequal_batches(tmp_path: Path, operand: str, batch_size: i
     fixture.write_text(json.dumps(payload), encoding="utf-8")
 
     result = _run_cli("--emit-mlir", fixture)
+
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert result.stderr == "error: rank-3 matmul requires equal batch dimensions\n"
+
+
+def test_cli_flattening_preserves_payload_validation_precedence(tmp_path: Path) -> None:
+    payload = json.loads(RANK3_FIXTURE.read_text(encoding="utf-8"))
+    payload["inputs"]["rhs"]["shape"][0] = 3
+    fixture = tmp_path / "unequal-batches.json"
+    fixture.write_text(json.dumps(payload), encoding="utf-8")
+
+    result = _run_cli("--emit-mlir", "--flatten-shared-rhs", fixture)
 
     assert result.returncode == 2
     assert result.stdout == ""

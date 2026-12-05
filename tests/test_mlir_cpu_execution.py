@@ -15,7 +15,10 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LLVM_BIN_ENV = "MLIR_LLVM19_BIN"
 LOWERING_PASSES = (
-    "--one-shot-bufferize=bufferize-function-boundaries",
+    # The check uses dense tensors. Give the bufferized function boundaries a
+    # known contiguous layout so collapse_shape can lower without memrefCopy.
+    "--one-shot-bufferize=bufferize-function-boundaries "
+    "function-boundary-type-conversion=identity-layout-map",
     "--convert-linalg-to-loops",
     "--convert-scf-to-cf",
     "--expand-strided-metadata",
@@ -135,15 +138,22 @@ def _append_checker(emitted: str, expected: list[int], *, shared_rhs: bool) -> s
     "expected_mismatches",
     [pytest.param(0, id="reference"), pytest.param(2, id="same-sum-wrong-oracle")],
 )
-@pytest.mark.parametrize("shared_rhs", [False, True], ids=["equal-batch", "shared-rhs"])
+@pytest.mark.parametrize(
+    ("shared_rhs", "emit_options"),
+    [
+        pytest.param(False, (), id="equal-batch"),
+        pytest.param(True, (), id="shared-rhs"),
+        pytest.param(True, ("--flatten-shared-rhs",), id="flattened-shared-rhs"),
+    ],
+)
 def test_batched_matmul_cpu_execution(
-    tmp_path: Path, expected_mismatches: int, shared_rhs: bool
+    tmp_path: Path, expected_mismatches: int, shared_rhs: bool, emit_options: tuple[str, ...]
 ) -> None:
     opt, runner = _llvm19_tools(tmp_path)
     fixture = "shared_rhs_matmul.json" if shared_rhs else "rank3_matmul.json"
     emitted = _run(
         [
-            sys.executable, "-m", "cost_model", "--emit-mlir",
+            sys.executable, "-m", "cost_model", "--emit-mlir", *emit_options,
             REPO_ROOT / "examples" / fixture,
         ],
         cwd=tmp_path,

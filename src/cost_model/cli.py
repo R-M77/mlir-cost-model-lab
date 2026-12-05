@@ -393,6 +393,11 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--flatten-shared-rhs",
+        action="store_true",
+        help="emit shared-RHS matmul as one named linalg.matmul (requires --emit-mlir)",
+    )
+    parser.add_argument(
         "--lowering-mode",
         choices=("scalar", "tiled"),
         default="scalar",
@@ -416,6 +421,8 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if args.flatten_shared_rhs and not args.emit_mlir:
+        parser.error("--flatten-shared-rhs requires --emit-mlir")
     if args.emit_mlir:
         if args.graph is None or args.benchmark is not None:
             parser.error("--emit-mlir requires a single graph path")
@@ -459,7 +466,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             assert args.graph is not None
             if args.emit_mlir:
-                sys.stdout.write(emit_matmul_mlir(_load_graph_payload(args.graph)))
+                sys.stdout.write(
+                    emit_matmul_mlir(
+                        _load_graph_payload(args.graph),
+                        flatten_shared_rhs=args.flatten_shared_rhs,
+                    )
+                )
                 return 0
             graph = load_graph(args.graph)
             if args.lower_matmul:

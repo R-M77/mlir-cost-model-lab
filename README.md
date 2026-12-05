@@ -81,14 +81,28 @@ Each command writes a raw MLIR module to stdout with a zero-filled accumulator.
 The emitter accepts one standalone static `f32` matmul: two rank-2 operands
 (`linalg.matmul`), two rank-3 operands with equal batch sizes
 (`linalg.batch_matmul`), or `[B, M, K] × [K, N] → [B, M, N]`
-(`linalg.generic`, which uses the same rank-2 RHS for every batch without copying it).
+(`linalg.generic`, which indexes the original rank-2 RHS for every batch).
 A rank-2 LHS with a rank-3 RHS and broadcasting between rank-3 operands are not
 supported. JSON analysis and `--lower-matmul` still accept only rank-2 matmul.
 The emitter does not compile or run the MLIR.
 
-To verify both emitted batched forms on a CPU, point `MLIR_LLVM19_BIN` to the
-absolute `bin` directory of a trusted LLVM 19 installation with working
-`mlir-opt` and `mlir-cpu-runner` executables:
+To try the alternative shared-RHS form, run from the repository root in an
+activated virtual environment:
+
+```bash
+python -m pip install -e '.[test]'
+python -m cost_model --emit-mlir --flatten-shared-rhs examples/shared_rhs_matmul.json
+```
+
+`--flatten-shared-rhs` requires `--emit-mlir` and a shared rank-2 RHS with a
+rank-3 LHS. It collapses the LHS batch and row dimensions to `[B*M, K]`, emits
+one named `linalg.matmul` with the original RHS, and expands `[B*M, N]` back to
+`[B, M, N]`. The `@matmul` signature is unchanged and the emitted IR has no
+batched RHS tensor. `B*M` must fit in a positive signed 64-bit dimension.
+
+To verify the equal-batch, default shared-RHS, and flattened shared-RHS forms
+on a CPU, point `MLIR_LLVM19_BIN` to the absolute `bin` directory of a trusted
+LLVM 19 installation with working `mlir-opt` and `mlir-cpu-runner` executables:
 
 ```bash
 MLIR_LLVM19_BIN=/path/to/llvm-19/bin python -m pytest -q tests/test_mlir_cpu_execution.py

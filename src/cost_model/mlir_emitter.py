@@ -17,8 +17,8 @@ def _tensor_type(tensor: Tensor) -> str:
     return f"tensor<{'x'.join(map(str, tensor.shape))}xf32>"
 
 
-def emit_matmul_mlir_graph(graph: Graph) -> str:
-    """Emit one standalone f32 matmul: rank-2, equal-batch, or shared RHS."""
+def emit_matmul_mlir_graph(graph: Graph, *, flatten_shared_rhs: bool = False) -> str:
+    """Emit one standalone f32 matmul, optionally flattening the shared-RHS form."""
     if len(graph.operations) != 1 or graph.operations[0].kind != "matmul":
         raise MatmulMlirEmissionError("matmul MLIR emission requires exactly one matmul operation")
     (operation,) = graph.operations
@@ -60,13 +60,44 @@ def emit_matmul_mlir_graph(graph: Graph) -> str:
     if output.shape != expected_shape:
         raise MatmulMlirEmissionError("matmul MLIR emission requires the inferred matmul result shape")
 
+    shared_rhs = len(lhs.shape) == 3 and len(rhs.shape) == 2
+    if flatten_shared_rhs and not shared_rhs:
+        raise MatmulMlirEmissionError("flattening requires a rank-3 LHS and a shared rank-2 RHS")
+
     lhs_type, rhs_type, output_type = map(_tensor_type, (lhs, rhs, output))
     rhs_ssa = "%lhs" if lhs_name == rhs_name else "%rhs"
     arguments = f"%lhs: {lhs_type}"
     if lhs_name != rhs_name:
         arguments += f", {rhs_ssa}: {rhs_type}"
+    accumulator_type = output_type
+    contraction_result = "%result"
+    collapse = expand = ""
     operands = f"ins(%lhs, {rhs_ssa} : {lhs_type}, {rhs_type}) outs(%zeroed : {output_type})"
-    if len(lhs.shape) == 3 and len(rhs.shape) == 2:
+    if flatten_shared_rhs:
+        batch, rows, reduction = lhs.shape
+        columns = rhs.shape[1]
+        flat_rows = batch * rows
+        if not 0 < flat_rows < 2**63:
+            raise MatmulMlirEmissionError(
+                "flattened B*M must be a positive signed 64-bit shape dimension"
+            )
+        flat_lhs_type = f"tensor<{flat_rows}x{reduction}xf32>"
+        accumulator_type = f"tensor<{flat_rows}x{columns}xf32>"
+        reassociation = "[[0, 1], [2]]"
+        collapse = (
+            f"    %flat_lhs = tensor.collapse_shape %lhs {reassociation}"
+            f" : {lhs_type} into {flat_lhs_type}\n"
+        )
+        contraction = (
+            f"linalg.matmul ins(%flat_lhs, {rhs_ssa} : {flat_lhs_type}, {rhs_type})"
+            f" outs(%zeroed : {accumulator_type})"
+        )
+        contraction_result = "%flat_result"
+        expand = (
+            f"    %result = tensor.expand_shape {contraction_result} {reassociation}"
+            f" output_shape [{batch}, {rows}, {columns}] : {accumulator_type} into {output_type}\n"
+        )
+    elif shared_rhs:
         contraction = (
             "linalg.generic {\n"
             "      indexing_maps = [affine_map<(b, m, n, k) -> (b, m, k)>, "
@@ -85,17 +116,22 @@ def emit_matmul_mlir_graph(graph: Graph) -> str:
     return (
         "module {\n"
         f"  func.func @matmul({arguments}) -> {output_type} {{\n"
-        f"    %init = tensor.empty() : {output_type}\n"
+        f"{collapse}"
+        f"    %init = tensor.empty() : {accumulator_type}\n"
         "    %zero = arith.constant 0.0 : f32\n"
-        f"    %zeroed = linalg.fill ins(%zero : f32) outs(%init : {output_type}) -> {output_type}\n"
-        f"    %result = {contraction} -> {output_type}\n"
+        f"    %zeroed = linalg.fill ins(%zero : f32) outs(%init : {accumulator_type})"
+        f" -> {accumulator_type}\n"
+        f"    {contraction_result} = {contraction} -> {accumulator_type}\n"
+        f"{expand}"
         f"    return %result : {output_type}\n"
         "  }\n"
         "}\n"
     )
 
 
-def emit_matmul_mlir(payload: Mapping[str, Any]) -> str:
+def emit_matmul_mlir(payload: Mapping[str, Any], *, flatten_shared_rhs: bool = False) -> str:
     """Validate a graph payload and emit its standalone matmul as textual MLIR."""
     # The report pipeline keeps its rank-2-only matmul rules.
-    return emit_matmul_mlir_graph(_parse_graph(payload, allow_batched_matmul=True))
+    return emit_matmul_mlir_graph(
+        _parse_graph(payload, allow_batched_matmul=True), flatten_shared_rhs=flatten_shared_rhs
+    )
