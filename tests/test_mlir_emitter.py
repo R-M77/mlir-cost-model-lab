@@ -13,6 +13,7 @@ from cost_model import (
     MatmulMlirEmissionError,
     Operation,
     Tensor,
+    emit_matmul_bias_relu_mlir,
     emit_matmul_mlir,
     emit_matmul_mlir_graph,
 )
@@ -20,6 +21,7 @@ from cost_model import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 RANK3_FIXTURE = REPO_ROOT / "examples" / "rank3_matmul.json"
 SHARED_RHS_FIXTURE = REPO_ROOT / "examples" / "shared_rhs_matmul.json"
+EPILOGUE_FIXTURE = REPO_ROOT / "examples" / "matmul_bias_relu.json"
 
 
 def _run_cli(*args: str | Path) -> subprocess.CompletedProcess[str]:
@@ -83,8 +85,9 @@ def test_cli_emits_exact_mlir_for_shared_rhs_matmul() -> None:
 """
 
 
-def test_cli_emits_exact_mlir_for_flattened_shared_rhs_matmul() -> None:
-    result = _run_cli("--emit-mlir", "--flatten-shared-rhs", SHARED_RHS_FIXTURE)
+@pytest.mark.parametrize("flag", ["--flatten-shared-rhs", "--f"], ids=["full-flag", "legacy-prefix"])
+def test_cli_emits_exact_mlir_for_flattened_shared_rhs_matmul(flag: str) -> None:
+    result = _run_cli("--emit-mlir", flag, SHARED_RHS_FIXTURE)
 
     assert result.returncode == 0, result.stderr
     assert result.stderr == ""
@@ -305,8 +308,137 @@ def test_emitter_rejects_non_f32_matmul() -> None:
         emit_matmul_mlir(payload)
 
 
+def test_cli_emits_fused_bias_relu_epilogue() -> None:
+    result = _run_cli("--emit-mlir", "--fuse-bias-relu", EPILOGUE_FIXTURE)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    assert result.stdout == """module {
+  func.func @matmul_bias_relu(%lhs: tensor<2x3xf32>, %rhs: tensor<3x4xf32>, %bias: tensor<4xf32>) -> tensor<2x4xf32> {
+    %init = tensor.empty() : tensor<2x4xf32>
+    %zero = arith.constant 0.0 : f32
+    %zeroed = linalg.fill ins(%zero : f32) outs(%init : tensor<2x4xf32>) -> tensor<2x4xf32>
+    %product = linalg.matmul ins(%lhs, %rhs : tensor<2x3xf32>, tensor<3x4xf32>) outs(%zeroed : tensor<2x4xf32>) -> tensor<2x4xf32>
+    %out = tensor.empty() : tensor<2x4xf32>
+    %result = linalg.generic {
+      indexing_maps = [affine_map<(m, n) -> (m, n)>, affine_map<(m, n) -> (n)>, affine_map<(m, n) -> (m, n)>],
+      iterator_types = ["parallel", "parallel"]
+    } ins(%product, %bias : tensor<2x4xf32>, tensor<4xf32>) outs(%out : tensor<2x4xf32>) {
+    ^bb0(%value: f32, %column_bias: f32, %unused: f32):
+      %sum = arith.addf %value, %column_bias : f32
+      %relu = arith.maximumf %sum, %zero : f32
+      linalg.yield %relu : f32
+    } -> tensor<2x4xf32>
+    return %result : tensor<2x4xf32>
+  }
+}
+"""
+
+
+def test_fused_epilogue_api_uses_shapes_and_connections_not_source_names() -> None:
+    payload = {
+        "name": "not an MLIR symbol!",
+        "inputs": {
+            "bias?!": {"shape": [3], "dtype": "f32"},
+            "right!": {"shape": [2, 3], "dtype": "f32"},
+            "left!": {"shape": [1, 2], "dtype": "f32"},
+        },
+        "ops": [
+            {"name": "first", "op": "matmul", "inputs": ["left!", "right!"], "outputs": ["p!"]},
+            {"name": "second", "op": "add", "inputs": ["p!", "bias?!"], "outputs": ["a!"]},
+            {"name": "third", "op": "relu", "inputs": ["a!"], "outputs": ["r!"]},
+        ],
+        "outputs": ["r!"],
+    }
+
+    module = emit_matmul_bias_relu_mlir(payload)
+
+    assert (
+        "@matmul_bias_relu(%lhs: tensor<1x2xf32>, %rhs: tensor<2x3xf32>, %bias: tensor<3xf32>)"
+        " -> tensor<1x3xf32>"
+    ) in module
+    assert "!" not in module
+
+
+@pytest.mark.parametrize(
+    ("flags", "diagnostic"),
+    [
+        ((), "--fuse-bias-relu requires --emit-mlir"),
+        (
+            ("--emit-mlir", "--flatten-shared-rhs"),
+            "--fuse-bias-relu cannot be combined with --flatten-shared-rhs",
+        ),
+    ],
+    ids=["requires-emission", "conflicts-with-flattening"],
+)
+def test_cli_rejects_invalid_fused_epilogue_flags(flags: tuple[str, ...], diagnostic: str) -> None:
+    result = _run_cli(*flags, "--fuse-bias-relu", EPILOGUE_FIXTURE)
+
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert result.stderr.splitlines()[-1].endswith(f"error: {diagnostic}")
+
+
+FUSED_EPILOGUE_ERRORS = {
+    "singleton-bias": "fused epilogue requires an exact rank-1 bias shape [N] matching RHS columns",
+    "rank-two-bias": "fused epilogue requires an exact rank-1 bias shape [N] matching RHS columns",
+    "incompatible-bias": "add inputs cannot be broadcast together",
+    "swapped-add": "fused epilogue requires add(matmul result, bias) followed by relu",
+    "bypassed-add": "fused epilogue requires add(matmul result, bias) followed by relu",
+    "extra-output": "fused epilogue requires the relu result as the only output",
+    "wrong-op": "fused epilogue requires exactly matmul, add, and relu in order",
+    "extra-input": "fused epilogue requires exactly three distinct graph inputs: two matrices and a bias",
+    "repeated-matrix": "fused epilogue requires exactly three distinct graph inputs: two matrices and a bias",
+    "rank-three-matmul": "matmul requires two rank-2 tensors",
+    "non-f32": "fused epilogue only supports f32 tensors",
+    "i64-overflow": "fused epilogue requires positive signed 64-bit shape dimensions",
+}
+
+
+@pytest.mark.parametrize("case", FUSED_EPILOGUE_ERRORS)
+def test_cli_rejects_unsupported_fused_epilogue(tmp_path: Path, case: str) -> None:
+    payload = json.loads(EPILOGUE_FIXTURE.read_text(encoding="utf-8"))
+    match case:
+        case "singleton-bias":
+            payload["inputs"]["bias"]["shape"] = [1]
+        case "rank-two-bias":
+            payload["inputs"]["bias"]["shape"] = [1, 4]
+        case "incompatible-bias":
+            payload["inputs"]["bias"]["shape"] = [5]
+        case "swapped-add":
+            payload["ops"][1]["inputs"].reverse()
+        case "bypassed-add":
+            payload["ops"][2]["inputs"] = ["product"]
+        case "extra-output":
+            payload["outputs"].append("product")
+        case "wrong-op":
+            payload["ops"][1]["op"] = "mul"
+        case "extra-input":
+            payload["inputs"]["unused"] = {"shape": [4], "dtype": "f32"}
+        case "repeated-matrix":
+            payload["inputs"]["lhs"]["shape"] = [4, 4]
+            payload["ops"][0]["inputs"] = ["lhs", "lhs"]
+        case "rank-three-matmul":
+            payload["inputs"]["lhs"]["shape"] = [2, 2, 3]
+        case "non-f32":
+            for tensor in payload["inputs"].values():
+                tensor["dtype"] = "f16"
+        case "i64-overflow":
+            payload["inputs"]["lhs"]["shape"][0] = 2**63
+        case _:
+            pytest.fail(f"unknown epilogue case: {case}")
+    fixture = tmp_path / f"{case}.json"
+    fixture.write_text(json.dumps(payload), encoding="utf-8")
+
+    result = _run_cli("--emit-mlir", "--fuse-bias-relu", fixture)
+
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert result.stderr == f"error: {FUSED_EPILOGUE_ERRORS[case]}\n"
+
+
 def test_cli_rejects_multi_operation_graph() -> None:
-    result = _run_cli("--emit-mlir", "examples/matmul_bias_relu.json")
+    result = _run_cli("--emit-mlir", EPILOGUE_FIXTURE)
 
     assert result.returncode == 2
     assert result.stdout == ""

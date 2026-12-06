@@ -1,4 +1,4 @@
-"""Deterministic textual MLIR for a standalone matmul graph."""
+"""Deterministic textual MLIR for matmul and a narrow matmul epilogue."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from .models import Graph, Tensor
-from .parser import GraphValidationError, _infer_matmul_shape, _parse_graph
+from .parser import GraphValidationError, _infer_matmul_shape, _parse_graph, parse_graph
 
 
 class MatmulMlirEmissionError(GraphValidationError):
@@ -134,4 +134,62 @@ def emit_matmul_mlir(payload: Mapping[str, Any], *, flatten_shared_rhs: bool = F
     # The report pipeline keeps its rank-2-only matmul rules.
     return emit_matmul_mlir_graph(
         _parse_graph(payload, allow_batched_matmul=True), flatten_shared_rhs=flatten_shared_rhs
+    )
+
+
+def emit_matmul_bias_relu_mlir(payload: Mapping[str, Any]) -> str:
+    """Emit a rank-2 f32 matmul followed by one column-bias and ReLU epilogue."""
+    graph = parse_graph(payload)
+    if tuple(op.kind for op in graph.operations) != ("matmul", "add", "relu"):
+        raise MatmulMlirEmissionError("fused epilogue requires exactly matmul, add, and relu in order")
+    matmul, add, relu = graph.operations
+    lhs_name, rhs_name = matmul.inputs
+    product_name, bias_name = add.inputs
+    if product_name != matmul.output or relu.inputs != (add.output,):
+        raise MatmulMlirEmissionError(
+            "fused epilogue requires add(matmul result, bias) followed by relu"
+        )
+    operands = {lhs_name, rhs_name, bias_name}
+    if len(operands) != 3 or operands != set(graph.inputs):
+        raise MatmulMlirEmissionError(
+            "fused epilogue requires exactly three distinct graph inputs: two matrices and a bias"
+        )
+    if graph.outputs != (relu.output,):
+        raise MatmulMlirEmissionError("fused epilogue requires the relu result as the only output")
+
+    lhs, rhs, bias = (graph.inputs[name] for name in (lhs_name, rhs_name, bias_name))
+    if any(tensor.dtype != "f32" for tensor in (lhs, rhs, bias)):
+        raise MatmulMlirEmissionError("fused epilogue only supports f32 tensors")
+    if bias.shape != (rhs.shape[1],):
+        raise MatmulMlirEmissionError(
+            "fused epilogue requires an exact rank-1 bias shape [N] matching RHS columns"
+        )
+    if any(dim >= 2**63 for tensor in (lhs, rhs, bias) for dim in tensor.shape):
+        raise MatmulMlirEmissionError("fused epilogue requires positive signed 64-bit shape dimensions")
+
+    lhs_type, rhs_type, bias_type = map(_tensor_type, (lhs, rhs, bias))
+    result_type = _tensor_type(graph.values[matmul.output])
+    return (
+        "module {\n"
+        f"  func.func @matmul_bias_relu(%lhs: {lhs_type}, %rhs: {rhs_type}, %bias: {bias_type})"
+        f" -> {result_type} {{\n"
+        f"    %init = tensor.empty() : {result_type}\n"
+        "    %zero = arith.constant 0.0 : f32\n"
+        f"    %zeroed = linalg.fill ins(%zero : f32) outs(%init : {result_type}) -> {result_type}\n"
+        f"    %product = linalg.matmul ins(%lhs, %rhs : {lhs_type}, {rhs_type})"
+        f" outs(%zeroed : {result_type}) -> {result_type}\n"
+        f"    %out = tensor.empty() : {result_type}\n"
+        "    %result = linalg.generic {\n"
+        "      indexing_maps = [affine_map<(m, n) -> (m, n)>, "
+        "affine_map<(m, n) -> (n)>, affine_map<(m, n) -> (m, n)>],\n"
+        '      iterator_types = ["parallel", "parallel"]\n'
+        f"    }} ins(%product, %bias : {result_type}, {bias_type}) outs(%out : {result_type}) {{\n"
+        "    ^bb0(%value: f32, %column_bias: f32, %unused: f32):\n"
+        "      %sum = arith.addf %value, %column_bias : f32\n"
+        "      %relu = arith.maximumf %sum, %zero : f32\n"
+        "      linalg.yield %relu : f32\n"
+        f"    }} -> {result_type}\n"
+        f"    return %result : {result_type}\n"
+        "  }\n"
+        "}\n"
     )

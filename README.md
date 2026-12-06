@@ -100,18 +100,42 @@ one named `linalg.matmul` with the original RHS, and expands `[B*M, N]` back to
 `[B, M, N]`. The `@matmul` signature is unchanged and the emitted IR has no
 batched RHS tensor. `B*M` must fit in a positive signed 64-bit dimension.
 
-To verify the equal-batch, default shared-RHS, and flattened shared-RHS forms
-on a CPU, point `MLIR_LLVM19_BIN` to the absolute `bin` directory of a trusted
+### Emit matmul with a fused column-bias and ReLU epilogue
+
+From the repository root in an activated virtual environment:
+
+```bash
+python -m pip install -e '.[test]'
+python -m cost_model --emit-mlir --fuse-bias-relu examples/matmul_bias_relu.json
+```
+
+The flag requires `--emit-mlir` and cannot be combined with `--flatten-shared-rhs`.
+It accepts only a static `f32` rank-2 matmul with two distinct matrix inputs and
+a third input that is exactly a rank-1 bias of length `N` (the RHS column count).
+The graph must be `matmul → add(product, bias) → relu`, with only the ReLU result
+as output. Without this flag, the standalone emitter still rejects this graph.
+
+The module zero-initializes the matmul accumulation, then adds the per-column
+bias and applies ReLU in one separate `linalg.generic` over rows and columns.
+There is no intermediate tensor between bias addition and ReLU. This fuses only
+the epilogue, not the whole kernel, and makes no speedup claim.
+
+### Verify the emitted MLIR on a CPU
+
+Point `MLIR_LLVM19_BIN` to the absolute `bin` directory of a trusted
 LLVM 19 installation with working `mlir-opt` and `mlir-cpu-runner` executables:
 
 ```bash
 MLIR_LLVM19_BIN=/path/to/llvm-19/bin python -m pytest -q tests/test_mlir_cpu_execution.py
 ```
 
-For each form the test checks all 16 results against independent Python dot
-products and detects two deliberately incorrect values even when the sum is unchanged.
-It tests correctness, not performance. With `MLIR_LLVM19_BIN` unset, pytest
-skips the native cases; an explicitly configured but unusable toolchain fails.
+The tests check all results against independent Python references: 16 elements
+for each batched form and 8 for the dense bias/ReLU fixture. Each check detects
+two deliberately incorrect values even when the sum is unchanged. The epilogue
+fixture checks both clamped and positive outputs and includes a cancellation case
+that distinguishes post-reduction bias from seeding the accumulator with bias.
+With `MLIR_LLVM19_BIN` unset, pytest skips the native cases; an explicitly
+configured but unusable toolchain fails.
 
 ## Run tests and regression gates
 
@@ -173,7 +197,7 @@ single `error:` diagnostic on stderr instead of a traceback. For graph files,
 | `estimator.py` | Baseline costs, roofline estimates and local fusion hints |
 | `optimizer.py` | Liveness and legality-scoped fusion cost planning |
 | `lowering.py` | Scalar and tiled/vector matmul representations |
-| `mlir_emitter.py` | Opt-in textual MLIR for standalone `f32` matmul |
+| `mlir_emitter.py` | Opt-in textual MLIR for standalone `f32` matmul or matmul with a column-bias/ReLU epilogue |
 | `cli.py` | Single/batch reports, selection, budget gates and output controls |
 
 Static positive dimensions and topologically ordered, single-output operations

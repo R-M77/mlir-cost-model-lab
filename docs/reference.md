@@ -23,7 +23,7 @@ The package under `src/cost_model` is split into small layers:
 - `estimator.py` — FLOP, byte-traffic, arithmetic-intensity, roofline, and baseline fusion calculations.
 - `optimizer.py` — opt-in liveness-aware elementwise fusion planning and before/after reporting.
 - `lowering.py` — an opt-in, target-independent scalar matmul lowering exercise and cost comparison.
-- `mlir_emitter.py` — opt-in textual MLIR for one standalone `f32` matmul.
+- `mlir_emitter.py` — opt-in textual MLIR for standalone `f32` matmul or matmul with a column-bias/ReLU epilogue.
 - `cli.py` / `__main__.py` — stable `python -m cost_model` interface, batch benchmark mode, deterministic budget gate, and readable JSON output.
 
 The parser processes operations in source order, so an operation can only use an input or an earlier result. Elementwise `add` and `mul` use trailing-dimension broadcasting; `matmul` is rank-2 only in the reporting paths. An optional validated target is carried with the graph. The estimator preserves operation order and emits JSON-friendly integer counts plus floating-point intensity and roofline values.
@@ -165,8 +165,9 @@ PYTHONPATH=src python -m cost_model --emit-mlir examples/shared_rhs_matmul.json
 ```
 
 `--emit-mlir` takes one graph file, writes raw MLIR to stdout on success,
-and does not write a JSON report. The graph must contain one `matmul`, with
-only its operands as graph inputs and its result as the only graph output.
+and does not write a JSON report. By default the graph must contain one
+`matmul`, with only its operands as graph inputs and its result as the only
+graph output.
 Operands and result must use `f32` and static positive signed 64-bit dimensions.
 The supported forms are:
 
@@ -198,11 +199,36 @@ The same emission is available through `emit_matmul_mlir(payload)` or
 `flatten_shared_rhs=True`; the default is `False`. The emitter needs no MLIR
 install; it produces text, not executable code or a performance estimate.
 
-The opt-in LLVM 19 CPU test checks all 16 outputs for equal-batch matmul and
-both shared-RHS forms against independent Python dot products. Changing two
-expected values without changing their sum must produce exactly two mismatches
-for each form. See the [README](../README.md#emit-standalone-matmul-as-mlir) for
-how to run the test.
+### Fused column-bias and ReLU epilogue
+
+From the repository root in an activated virtual environment:
+
+```bash
+python -m pip install -e '.[test]'
+python -m cost_model --emit-mlir --fuse-bias-relu examples/matmul_bias_relu.json
+```
+
+`--fuse-bias-relu` requires `--emit-mlir` and is incompatible with
+`--flatten-shared-rhs`. The Python API is `emit_matmul_bias_relu_mlir(payload)`.
+It accepts exactly three distinct `f32` graph inputs: `[M, K]`, `[K, N]`, and
+a rank-1 `[N]` column bias, all with static positive signed 64-bit dimensions.
+The three operations must be `matmul`, `add(product, bias)`, and `relu(add_result)`
+in that order, with the ReLU result as the only graph output. No other bias
+broadcast or graph pattern is accepted. For unsupported graphs the CLI exits
+with status `2`, a diagnostic on stderr, and empty stdout. Analysis and lowering
+are unchanged.
+
+`@matmul_bias_relu` runs a zero-initialized `linalg.matmul`, then one separate
+`linalg.generic` with parallel row and column iterators and the bias indexed by
+column only. Its region adds bias after the reduction with `arith.addf` and
+applies `arith.maximumf` against positive zero (which propagates NaNs). It does
+not materialize a separate biased tensor. This is epilogue fusion, not fusion
+into the matmul reduction or a performance claim.
+
+The opt-in LLVM 19 CPU tests check all 16 outputs for each batched form and all
+8 for the dense bias/ReLU fixture against independent Python references. Each
+test detects two incorrect expected values even when their sum is unchanged.
+See the [README](../README.md#verify-the-emitted-mlir-on-a-cpu) for how to run them.
 
 ## Matmul lowering exercise
 

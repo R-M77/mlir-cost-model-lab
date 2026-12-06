@@ -12,7 +12,7 @@ from typing import Any, Sequence
 
 from .estimator import estimate_graph
 from .lowering import compare_matmul_lowering_graph
-from .mlir_emitter import emit_matmul_mlir
+from .mlir_emitter import emit_matmul_bias_relu_mlir, emit_matmul_mlir
 from .optimizer import optimize_graph
 from .parser import GraphValidationError, _decode_json, _load_graph_payload, load_graph
 
@@ -397,6 +397,13 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="emit shared-RHS matmul as one named linalg.matmul (requires --emit-mlir)",
     )
+    # Preserve the previously unambiguous abbreviation now that both flags start with --f.
+    parser.add_argument("--f", dest="flatten_shared_rhs", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--fuse-bias-relu",
+        action="store_true",
+        help="emit one column-bias and ReLU epilogue after rank-2 matmul (requires --emit-mlir)",
+    )
     parser.add_argument(
         "--lowering-mode",
         choices=("scalar", "tiled"),
@@ -423,6 +430,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.flatten_shared_rhs and not args.emit_mlir:
         parser.error("--flatten-shared-rhs requires --emit-mlir")
+    if args.fuse_bias_relu and not args.emit_mlir:
+        parser.error("--fuse-bias-relu requires --emit-mlir")
+    if args.fuse_bias_relu and args.flatten_shared_rhs:
+        parser.error("--fuse-bias-relu cannot be combined with --flatten-shared-rhs")
     if args.emit_mlir:
         if args.graph is None or args.benchmark is not None:
             parser.error("--emit-mlir requires a single graph path")
@@ -466,12 +477,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             assert args.graph is not None
             if args.emit_mlir:
-                sys.stdout.write(
-                    emit_matmul_mlir(
-                        _load_graph_payload(args.graph),
-                        flatten_shared_rhs=args.flatten_shared_rhs,
-                    )
-                )
+                payload = _load_graph_payload(args.graph)
+                if args.fuse_bias_relu:
+                    module = emit_matmul_bias_relu_mlir(payload)
+                else:
+                    module = emit_matmul_mlir(payload, flatten_shared_rhs=args.flatten_shared_rhs)
+                sys.stdout.write(module)
                 return 0
             graph = load_graph(args.graph)
             if args.lower_matmul:

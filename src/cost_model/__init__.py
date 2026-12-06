@@ -6,7 +6,12 @@ from .lowering import (
     compare_matmul_lowering,
     compare_matmul_lowering_graph,
 )
-from .mlir_emitter import MatmulMlirEmissionError, emit_matmul_mlir, emit_matmul_mlir_graph
+from .mlir_emitter import (
+    MatmulMlirEmissionError,
+    emit_matmul_bias_relu_mlir,
+    emit_matmul_mlir,
+    emit_matmul_mlir_graph,
+)
 from .models import Graph, Operation, Target, Tensor
 from .optimizer import optimize_graph
 from .parser import GraphValidationError, load_graph, parse_graph
@@ -22,6 +27,7 @@ __all__ = [
     "analyze_graph",
     "compare_matmul_lowering",
     "compare_matmul_lowering_graph",
+    "emit_matmul_bias_relu_mlir",
     "emit_matmul_mlir",
     "emit_matmul_mlir_graph",
     "estimate_graph",
