@@ -169,6 +169,13 @@ and does not write a JSON report. By default the graph must contain one
 `matmul`, with only its operands as graph inputs and its result as the only
 graph output.
 Operands and result must use `f32` and static positive signed 64-bit dimensions.
+Each tensor's dense footprint (`4 × product of dimensions` bytes) must be at
+most `2**63 - 1` bytes, including inferred results. This is a conservative
+64-bit dense layout limit for this emitter, not a guarantee that a tensor can
+be allocated or a limit on JSON analysis or lowering. On a footprint violation
+the CLI exits with status `2`, a diagnostic on stderr, and empty stdout; the
+Python emitter raises `MatmulMlirEmissionError`.
+
 The supported forms are:
 
 | Operands → result | MLIR operation |
@@ -187,10 +194,12 @@ zero-initialize the accumulator and return the result from `@matmul`.
 `[B, M, K] × [K, N] → [B, M, N]`. It uses `tensor.collapse_shape` on the LHS
 to combine batch and row in that order, computes `[B*M, N]` with one named
 `linalg.matmul`, and restores `[B, M, N]` with `tensor.expand_shape`. The
-`@matmul` signature is unchanged. Neither shared-RHS form introduces a
-rank-3 RHS tensor in the emitted IR. If the flag is used outside that scope
-or `B*M` does not fit in a positive signed 64-bit dimension, the CLI exits
-with status `2`, a diagnostic on stderr, and empty stdout.
+`@matmul` signature is unchanged, and the flattened forms of the LHS and
+result have the same dense footprints as the original tensors. Neither
+shared-RHS form introduces a rank-3 RHS tensor in the emitted IR. If the flag
+is used outside that scope or `B*M` does not fit in a positive signed 64-bit
+dimension, the CLI exits with status `2`, a diagnostic on stderr, and empty
+stdout.
 
 This output mode cannot be combined with benchmark or JSON report options.
 JSON analysis and the counted `--lower-matmul` exercise remain rank-2 only.
@@ -212,6 +221,7 @@ python -m cost_model --emit-mlir --fuse-bias-relu examples/matmul_bias_relu.json
 `--flatten-shared-rhs`. The Python API is `emit_matmul_bias_relu_mlir(payload)`.
 It accepts exactly three distinct `f32` graph inputs: `[M, K]`, `[K, N]`, and
 a rank-1 `[N]` column bias, all with static positive signed 64-bit dimensions.
+The same dense byte limit applies to all three inputs and inferred results.
 The three operations must be `matmul`, `add(product, bias)`, and `relu(add_result)`
 in that order, with the ReLU result as the only graph output. No other bias
 broadcast or graph pattern is accepted. For unsupported graphs the CLI exits

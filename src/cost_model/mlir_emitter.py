@@ -13,6 +13,14 @@ class MatmulMlirEmissionError(GraphValidationError):
     """Raised when a graph is outside the MLIR emitter's scope."""
 
 
+def _validate_dense_f32_byte_sizes(*tensors: Tensor) -> None:
+    for tensor in tensors:
+        if tensor.nbytes >= 2**63:
+            raise MatmulMlirEmissionError(
+                f"dense f32 byte size must be at most 2**63 - 1 for tensor {tensor.name!r}"
+            )
+
+
 def _tensor_type(tensor: Tensor) -> str:
     return f"tensor<{'x'.join(map(str, tensor.shape))}xf32>"
 
@@ -63,7 +71,14 @@ def emit_matmul_mlir_graph(graph: Graph, *, flatten_shared_rhs: bool = False) ->
     shared_rhs = len(lhs.shape) == 3 and len(rhs.shape) == 2
     if flatten_shared_rhs and not shared_rhs:
         raise MatmulMlirEmissionError("flattening requires a rank-3 LHS and a shared rank-2 RHS")
+    flat_rows = lhs.shape[0] * lhs.shape[1] if flatten_shared_rhs else None
+    if flat_rows is not None and not 0 < flat_rows < 2**63:
+        raise MatmulMlirEmissionError(
+            "flattened B*M must be a positive signed 64-bit shape dimension"
+        )
 
+    # Flattening preserves the element counts of the LHS and the result.
+    _validate_dense_f32_byte_sizes(lhs, rhs, output)
     lhs_type, rhs_type, output_type = map(_tensor_type, (lhs, rhs, output))
     rhs_ssa = "%lhs" if lhs_name == rhs_name else "%rhs"
     arguments = f"%lhs: {lhs_type}"
@@ -73,14 +88,9 @@ def emit_matmul_mlir_graph(graph: Graph, *, flatten_shared_rhs: bool = False) ->
     contraction_result = "%result"
     collapse = expand = ""
     operands = f"ins(%lhs, {rhs_ssa} : {lhs_type}, {rhs_type}) outs(%zeroed : {output_type})"
-    if flatten_shared_rhs:
+    if flat_rows is not None:
         batch, rows, reduction = lhs.shape
         columns = rhs.shape[1]
-        flat_rows = batch * rows
-        if not 0 < flat_rows < 2**63:
-            raise MatmulMlirEmissionError(
-                "flattened B*M must be a positive signed 64-bit shape dimension"
-            )
         flat_lhs_type = f"tensor<{flat_rows}x{reduction}xf32>"
         accumulator_type = f"tensor<{flat_rows}x{columns}xf32>"
         reassociation = "[[0, 1], [2]]"
@@ -167,8 +177,12 @@ def emit_matmul_bias_relu_mlir(payload: Mapping[str, Any]) -> str:
     if any(dim >= 2**63 for tensor in (lhs, rhs, bias) for dim in tensor.shape):
         raise MatmulMlirEmissionError("fused epilogue requires positive signed 64-bit shape dimensions")
 
+    product = graph.values[matmul.output]
+    _validate_dense_f32_byte_sizes(
+        lhs, rhs, bias, product, graph.values[add.output], graph.values[relu.output]
+    )
     lhs_type, rhs_type, bias_type = map(_tensor_type, (lhs, rhs, bias))
-    result_type = _tensor_type(graph.values[matmul.output])
+    result_type = _tensor_type(product)
     return (
         "module {\n"
         f"  func.func @matmul_bias_relu(%lhs: {lhs_type}, %rhs: {rhs_type}, %bias: {bias_type})"

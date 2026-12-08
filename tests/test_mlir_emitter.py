@@ -19,6 +19,7 @@ from cost_model import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+RANK2_FIXTURE = REPO_ROOT / "examples" / "matmul_lowering.json"
 RANK3_FIXTURE = REPO_ROOT / "examples" / "rank3_matmul.json"
 SHARED_RHS_FIXTURE = REPO_ROOT / "examples" / "shared_rhs_matmul.json"
 EPILOGUE_FIXTURE = REPO_ROOT / "examples" / "matmul_bias_relu.json"
@@ -128,6 +129,68 @@ def test_cli_emits_rank_two_matmul() -> None:
     assert result.returncode == 0, result.stderr
     assert "linalg.matmul ins(%lhs, %rhs : tensor<2x3xf32>, tensor<3x4xf32>)" in result.stdout
     assert "return %result : tensor<2x4xf32>" in result.stdout
+
+
+def test_cli_rejects_out_of_range_dense_matmul_result(tmp_path: Path) -> None:
+    payload = json.loads(RANK2_FIXTURE.read_text(encoding="utf-8"))
+    # Both operands fit; the result is the first out-of-range f32 size (2**63 bytes).
+    payload["inputs"]["lhs"]["shape"] = [2**30, 1]
+    payload["inputs"]["rhs"]["shape"] = [1, 2**31]
+    fixture = tmp_path / "dense-result-overflow.json"
+    fixture.write_text(json.dumps(payload), encoding="utf-8")
+
+    result = _run_cli("--emit-mlir", fixture)
+
+    assert result.returncode == 2, result.stdout
+    assert result.stdout == ""
+    assert result.stderr == (
+        "error: dense f32 byte size must be at most 2**63 - 1 for tensor 'output'\n"
+    )
+
+
+def test_emitter_accepts_largest_in_range_dense_f32_footprint() -> None:
+    payload = json.loads(RANK2_FIXTURE.read_text(encoding="utf-8"))
+    columns = (2**63 - 1) // 4  # The RHS and result both occupy 2**63 - 4 bytes.
+    payload["inputs"]["lhs"]["shape"] = [1, 1]
+    payload["inputs"]["rhs"]["shape"] = [1, columns]
+
+    module = emit_matmul_mlir(payload)
+
+    assert f"return %result : tensor<1x{columns}xf32>" in module
+
+
+@pytest.mark.parametrize(("rows", "columns", "operand"), [(2, 1, "lhs"), (1, 2, "rhs")])
+def test_emitter_rejects_independently_oversized_dense_operand(
+    rows: int, columns: int, operand: str
+) -> None:
+    payload = json.loads(RANK2_FIXTURE.read_text(encoding="utf-8"))
+    # Only the named operand reaches 2**63 bytes; the result has two elements.
+    payload["inputs"]["lhs"]["shape"] = [rows, 2**60]
+    payload["inputs"]["rhs"]["shape"] = [2**60, columns]
+
+    with pytest.raises(MatmulMlirEmissionError, match=f"dense f32 byte size .* tensor '{operand}'"):
+        emit_matmul_mlir(payload)
+
+
+@pytest.mark.parametrize(
+    ("fixture", "rhs_shape", "flatten_shared_rhs"),
+    [
+        (RANK3_FIXTURE, [2, 1, 2**31], False),
+        (SHARED_RHS_FIXTURE, [1, 2**31], False),
+        (SHARED_RHS_FIXTURE, [1, 2**31], True),
+    ],
+    ids=["equal-batch", "shared-rhs", "flattened-shared-rhs"],
+)
+def test_emitter_rejects_out_of_range_batched_dense_result(
+    fixture: Path, rhs_shape: list[int], flatten_shared_rhs: bool
+) -> None:
+    payload = json.loads(fixture.read_text(encoding="utf-8"))
+    # B*M fits in a dimension, and only the result reaches 2**63 bytes.
+    payload["inputs"]["lhs"]["shape"] = [2, 2**29, 1]
+    payload["inputs"]["rhs"]["shape"] = rhs_shape
+
+    with pytest.raises(MatmulMlirEmissionError, match="dense f32 byte size .* tensor 'output'"):
+        emit_matmul_mlir(payload, flatten_shared_rhs=flatten_shared_rhs)
 
 
 @pytest.mark.parametrize(
@@ -333,6 +396,24 @@ def test_cli_emits_fused_bias_relu_epilogue() -> None:
   }
 }
 """
+
+
+def test_cli_rejects_out_of_range_dense_fused_result(tmp_path: Path) -> None:
+    payload = json.loads(EPILOGUE_FIXTURE.read_text(encoding="utf-8"))
+    # The matmul and epilogue results exceed the bound; all three inputs fit.
+    payload["inputs"]["lhs"]["shape"] = [2**30, 1]
+    payload["inputs"]["rhs"]["shape"] = [1, 2**31]
+    payload["inputs"]["bias"]["shape"] = [2**31]
+    fixture = tmp_path / "dense-fused-overflow.json"
+    fixture.write_text(json.dumps(payload), encoding="utf-8")
+
+    result = _run_cli("--emit-mlir", "--fuse-bias-relu", fixture)
+
+    assert result.returncode == 2, result.stdout
+    assert result.stdout == ""
+    assert result.stderr == (
+        "error: dense f32 byte size must be at most 2**63 - 1 for tensor 'product'\n"
+    )
 
 
 def test_fused_epilogue_api_uses_shapes_and_connections_not_source_names() -> None:
