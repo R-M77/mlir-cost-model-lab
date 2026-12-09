@@ -229,11 +229,26 @@ with status `2`, a diagnostic on stderr, and empty stdout. Analysis and lowering
 are unchanged.
 
 `@matmul_bias_relu` runs a zero-initialized `linalg.matmul`, then one separate
-`linalg.generic` with parallel row and column iterators and the bias indexed by
-column only. Its region adds bias after the reduction with `arith.addf` and
-applies `arith.maximumf` against positive zero (which propagates NaNs). It does
-not materialize a separate biased tensor. This is epilogue fusion, not fusion
-into the matmul reduction or a performance claim.
+`linalg.generic` with parallel row and column iterators. The bias is its only
+`ins` operand, indexed by column; the matmul result is its `outs` operand,
+indexed by row and column. The region reads the previous destination element,
+adds bias after the reduction with `arith.addf`, and applies `arith.maximumf`
+against positive zero (which propagates NaNs). Because only the ReLU result is
+exported, no separate destination tensor is needed. This is epilogue fusion,
+not fusion into the matmul reduction.
+
+With `MLIR_LLVM19_BIN` pointing to the LLVM 19 `bin` directory, run:
+
+```bash
+python -m cost_model --emit-mlir --fuse-bias-relu examples/matmul_bias_relu.json \
+  | "$MLIR_LLVM19_BIN/mlir-opt" \
+      '--one-shot-bufferize=bufferize-function-boundaries function-boundary-type-conversion=identity-layout-map'
+```
+
+The bufferization regression test checks that this example produces one
+`memref.alloc` operation and no `memref.copy` operations, verified with LLVM
+19.1.7 and the options above. These IR counts do not imply a speedup or a
+general memory guarantee.
 
 The opt-in LLVM 19 CPU tests check all 16 outputs for each batched form and all
 8 for the dense bias/ReLU fixture against independent Python references. Each

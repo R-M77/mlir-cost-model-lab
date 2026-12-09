@@ -189,6 +189,21 @@ def test_batched_matmul_cpu_execution(
     assert result.strip() == str(expected_mismatches), f"CPU runner mismatch count: {result!r}"
 
 
+def test_fused_bias_relu_bufferizes_in_place(tmp_path: Path) -> None:
+    opt, _ = _llvm19_tools(tmp_path)
+    emitted = _run(
+        [
+            sys.executable, "-m", "cost_model", "--emit-mlir", "--fuse-bias-relu",
+            REPO_ROOT / "examples" / "matmul_bias_relu.json",
+        ],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")},
+    )
+    bufferized = _run([opt, LOWERING_PASSES[0]], cwd=tmp_path, stdin=emitted)
+    assert len(re.findall(r"\bmemref\.alloc\b", bufferized)) == 1
+    assert not re.search(r"\bmemref\.copy\b", bufferized)
+
+
 def _f32(value: float) -> float:
     return struct.unpack("!f", struct.pack("!f", value))[0]
 

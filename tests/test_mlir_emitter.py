@@ -382,12 +382,11 @@ def test_cli_emits_fused_bias_relu_epilogue() -> None:
     %zero = arith.constant 0.0 : f32
     %zeroed = linalg.fill ins(%zero : f32) outs(%init : tensor<2x4xf32>) -> tensor<2x4xf32>
     %product = linalg.matmul ins(%lhs, %rhs : tensor<2x3xf32>, tensor<3x4xf32>) outs(%zeroed : tensor<2x4xf32>) -> tensor<2x4xf32>
-    %out = tensor.empty() : tensor<2x4xf32>
     %result = linalg.generic {
-      indexing_maps = [affine_map<(m, n) -> (m, n)>, affine_map<(m, n) -> (n)>, affine_map<(m, n) -> (m, n)>],
+      indexing_maps = [affine_map<(m, n) -> (n)>, affine_map<(m, n) -> (m, n)>],
       iterator_types = ["parallel", "parallel"]
-    } ins(%product, %bias : tensor<2x4xf32>, tensor<4xf32>) outs(%out : tensor<2x4xf32>) {
-    ^bb0(%value: f32, %column_bias: f32, %unused: f32):
+    } ins(%bias : tensor<4xf32>) outs(%product : tensor<2x4xf32>) {
+    ^bb0(%column_bias: f32, %value: f32):
       %sum = arith.addf %value, %column_bias : f32
       %relu = arith.maximumf %sum, %zero : f32
       linalg.yield %relu : f32

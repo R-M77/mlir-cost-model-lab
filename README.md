@@ -117,8 +117,22 @@ as output. Without this flag, the standalone emitter still rejects this graph.
 
 The module zero-initializes the matmul accumulation, then adds the per-column
 bias and applies ReLU in one separate `linalg.generic` over rows and columns.
-There is no intermediate tensor between bias addition and ReLU. This fuses only
-the epilogue, not the whole kernel, and makes no speedup claim.
+The epilogue uses the matmul result as its destination instead of creating a
+second `tensor.empty`; only the final ReLU result is returned. This fuses only
+the epilogue, not the whole kernel.
+
+With `MLIR_LLVM19_BIN` set to the LLVM 19 `bin` directory, inspect the
+bufferized example:
+
+```bash
+python -m cost_model --emit-mlir --fuse-bias-relu examples/matmul_bias_relu.json \
+  | "$MLIR_LLVM19_BIN/mlir-opt" \
+      '--one-shot-bufferize=bufferize-function-boundaries function-boundary-type-conversion=identity-layout-map'
+```
+
+With LLVM 19.1.7, this example and pass configuration produce one
+`memref.alloc` operation and no `memref.copy` operations. This is an IR
+operation count, not a speedup claim or a general memory guarantee.
 
 ### Verify the emitted MLIR on a CPU
 
