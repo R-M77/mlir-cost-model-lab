@@ -21,8 +21,8 @@ def _validate_dense_f32_byte_sizes(*tensors: Tensor) -> None:
             )
 
 
-def _tensor_type(tensor: Tensor) -> str:
-    return f"tensor<{'x'.join(map(str, tensor.shape))}xf32>"
+def _shaped_f32_type(tensor: Tensor, container: str = "tensor") -> str:
+    return f"{container}<{'x'.join(map(str, tensor.shape))}xf32>"
 
 
 def emit_matmul_mlir_graph(graph: Graph, *, flatten_shared_rhs: bool = False) -> str:
@@ -79,7 +79,7 @@ def emit_matmul_mlir_graph(graph: Graph, *, flatten_shared_rhs: bool = False) ->
 
     # Flattening preserves the element counts of the LHS and the result.
     _validate_dense_f32_byte_sizes(lhs, rhs, output)
-    lhs_type, rhs_type, output_type = map(_tensor_type, (lhs, rhs, output))
+    lhs_type, rhs_type, output_type = map(_shaped_f32_type, (lhs, rhs, output))
     rhs_ssa = "%lhs" if lhs_name == rhs_name else "%rhs"
     arguments = f"%lhs: {lhs_type}"
     if lhs_name != rhs_name:
@@ -147,8 +147,14 @@ def emit_matmul_mlir(payload: Mapping[str, Any], *, flatten_shared_rhs: bool = F
     )
 
 
-def emit_matmul_bias_relu_mlir(payload: Mapping[str, Any]) -> str:
-    """Emit a rank-2 f32 matmul followed by one column-bias and ReLU epilogue."""
+def emit_matmul_bias_relu_mlir(
+    payload: Mapping[str, Any], *, destination_buffer: bool = False
+) -> str:
+    """Emit a rank-2 f32 matmul followed by a column-bias and ReLU epilogue.
+
+    With destination_buffer=True, overwrite a caller-owned writable memref
+    of the result shape and identity layout, disjoint from all inputs.
+    """
     graph = parse_graph(payload)
     if tuple(op.kind for op in graph.operations) != ("matmul", "add", "relu"):
         raise MatmulMlirEmissionError("fused epilogue requires exactly matmul, add, and relu in order")
@@ -181,26 +187,46 @@ def emit_matmul_bias_relu_mlir(payload: Mapping[str, Any]) -> str:
     _validate_dense_f32_byte_sizes(
         lhs, rhs, bias, product, graph.values[add.output], graph.values[relu.output]
     )
-    lhs_type, rhs_type, bias_type = map(_tensor_type, (lhs, rhs, bias))
-    result_type = _tensor_type(product)
-    return (
-        "module {\n"
-        f"  func.func @matmul_bias_relu(%lhs: {lhs_type}, %rhs: {rhs_type}, %bias: {bias_type})"
-        f" -> {result_type} {{\n"
-        f"    %init = tensor.empty() : {result_type}\n"
-        "    %zero = arith.constant 0.0 : f32\n"
-        f"    %zeroed = linalg.fill ins(%zero : f32) outs(%init : {result_type}) -> {result_type}\n"
-        f"    %product = linalg.matmul ins(%lhs, %rhs : {lhs_type}, {rhs_type})"
-        f" outs(%zeroed : {result_type}) -> {result_type}\n"
-        "    %result = linalg.generic {\n"
+    container = "memref" if destination_buffer else "tensor"
+    lhs_type, rhs_type, bias_type, result_type = (
+        _shaped_f32_type(tensor, container) for tensor in (lhs, rhs, bias, product)
+    )
+    arguments = f"%lhs: {lhs_type}, %rhs: {rhs_type}, %bias: {bias_type}"
+    matmul_inputs = f"ins(%lhs, %rhs : {lhs_type}, {rhs_type})"
+    epilogue_dest = "%dest" if destination_buffer else "%product"
+    epilogue = (
+        "linalg.generic {\n"
         "      indexing_maps = [affine_map<(m, n) -> (n)>, affine_map<(m, n) -> (m, n)>],\n"
         '      iterator_types = ["parallel", "parallel"]\n'
-        f"    }} ins(%bias : {bias_type}) outs(%product : {result_type}) {{\n"
+        f"    }} ins(%bias : {bias_type}) outs({epilogue_dest} : {result_type}) {{\n"
         "    ^bb0(%column_bias: f32, %value: f32):\n"
         "      %sum = arith.addf %value, %column_bias : f32\n"
         "      %relu = arith.maximumf %sum, %zero : f32\n"
         "      linalg.yield %relu : f32\n"
-        f"    }} -> {result_type}\n"
+        "    }"
+    )
+    if destination_buffer:
+        destination = f"outs(%dest : {result_type})"
+        return (
+            "module {\n"
+            f"  func.func @matmul_bias_relu_into({arguments}, %dest: {result_type}) {{\n"
+            "    %zero = arith.constant 0.0 : f32\n"
+            f"    linalg.fill ins(%zero : f32) {destination}\n"
+            f"    linalg.matmul {matmul_inputs} {destination}\n"
+            f"    {epilogue}\n"
+            "    return\n"
+            "  }\n"
+            "}\n"
+        )
+    return (
+        "module {\n"
+        f"  func.func @matmul_bias_relu({arguments}) -> {result_type} {{\n"
+        f"    %init = tensor.empty() : {result_type}\n"
+        "    %zero = arith.constant 0.0 : f32\n"
+        f"    %zeroed = linalg.fill ins(%zero : f32) outs(%init : {result_type}) -> {result_type}\n"
+        f"    %product = linalg.matmul {matmul_inputs}"
+        f" outs(%zeroed : {result_type}) -> {result_type}\n"
+        f"    %result = {epilogue} -> {result_type}\n"
         f"    return %result : {result_type}\n"
         "  }\n"
         "}\n"

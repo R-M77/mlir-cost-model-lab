@@ -329,8 +329,18 @@ def _budget_diagnostic(violations: list[dict[str, Any]]) -> str:
     )
 
 
+class _ArgumentParser(argparse.ArgumentParser):
+    def _get_option_tuples(self, option_string: str):
+        # Exact matches are handled before prefix matching. Keep the new flag
+        # exact-only so it doesn't turn previously unknown prefixes into flags.
+        return [
+            match for match in super()._get_option_tuples(option_string)
+            if match[1] != "--destination-buffer"
+        ]
+
+
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _ArgumentParser(
         description=(
             "Estimate deterministic costs for an MLIR-inspired tensor graph; "
             "include an input target for roofline lower bounds."
@@ -405,6 +415,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="emit one column-bias and ReLU epilogue after rank-2 matmul (requires --emit-mlir)",
     )
     parser.add_argument(
+        "--destination-buffer",
+        action="store_true",
+        help="emit the fused result into a caller-owned memref",
+    )
+    parser.add_argument(
         "--lowering-mode",
         choices=("scalar", "tiled"),
         default="scalar",
@@ -434,6 +449,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--fuse-bias-relu requires --emit-mlir")
     if args.fuse_bias_relu and args.flatten_shared_rhs:
         parser.error("--fuse-bias-relu cannot be combined with --flatten-shared-rhs")
+    if args.destination_buffer and not (args.emit_mlir and args.fuse_bias_relu):
+        parser.error("--destination-buffer requires --emit-mlir and --fuse-bias-relu")
     if args.emit_mlir:
         if args.graph is None or args.benchmark is not None:
             parser.error("--emit-mlir requires a single graph path")
@@ -479,7 +496,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.emit_mlir:
                 payload = _load_graph_payload(args.graph)
                 if args.fuse_bias_relu:
-                    module = emit_matmul_bias_relu_mlir(payload)
+                    module = emit_matmul_bias_relu_mlir(
+                        payload, destination_buffer=args.destination_buffer
+                    )
                 else:
                     module = emit_matmul_mlir(payload, flatten_shared_rhs=args.flatten_shared_rhs)
                 sys.stdout.write(module)

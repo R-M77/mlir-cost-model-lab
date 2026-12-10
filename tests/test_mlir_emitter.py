@@ -23,6 +23,7 @@ RANK2_FIXTURE = REPO_ROOT / "examples" / "matmul_lowering.json"
 RANK3_FIXTURE = REPO_ROOT / "examples" / "rank3_matmul.json"
 SHARED_RHS_FIXTURE = REPO_ROOT / "examples" / "shared_rhs_matmul.json"
 EPILOGUE_FIXTURE = REPO_ROOT / "examples" / "matmul_bias_relu.json"
+FUSED_ABIS = [pytest.param((), id="tensor"), pytest.param(("--destination-buffer",), id="destination")]
 
 
 def _run_cli(*args: str | Path) -> subprocess.CompletedProcess[str]:
@@ -397,7 +398,33 @@ def test_cli_emits_fused_bias_relu_epilogue() -> None:
 """
 
 
-def test_cli_rejects_out_of_range_dense_fused_result(tmp_path: Path) -> None:
+def test_cli_emits_fused_bias_relu_into_destination_buffer() -> None:
+    result = _run_cli("--emit-mlir", "--fuse-bias-relu", "--destination-buffer", EPILOGUE_FIXTURE)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    assert result.stdout == """module {
+  func.func @matmul_bias_relu_into(%lhs: memref<2x3xf32>, %rhs: memref<3x4xf32>, %bias: memref<4xf32>, %dest: memref<2x4xf32>) {
+    %zero = arith.constant 0.0 : f32
+    linalg.fill ins(%zero : f32) outs(%dest : memref<2x4xf32>)
+    linalg.matmul ins(%lhs, %rhs : memref<2x3xf32>, memref<3x4xf32>) outs(%dest : memref<2x4xf32>)
+    linalg.generic {
+      indexing_maps = [affine_map<(m, n) -> (n)>, affine_map<(m, n) -> (m, n)>],
+      iterator_types = ["parallel", "parallel"]
+    } ins(%bias : memref<4xf32>) outs(%dest : memref<2x4xf32>) {
+    ^bb0(%column_bias: f32, %value: f32):
+      %sum = arith.addf %value, %column_bias : f32
+      %relu = arith.maximumf %sum, %zero : f32
+      linalg.yield %relu : f32
+    }
+    return
+  }
+}
+"""
+
+
+@pytest.mark.parametrize("abi_flags", FUSED_ABIS)
+def test_cli_rejects_out_of_range_dense_fused_result(tmp_path: Path, abi_flags: tuple[str, ...]) -> None:
     payload = json.loads(EPILOGUE_FIXTURE.read_text(encoding="utf-8"))
     # The matmul and epilogue results exceed the bound; all three inputs fit.
     payload["inputs"]["lhs"]["shape"] = [2**30, 1]
@@ -406,7 +433,7 @@ def test_cli_rejects_out_of_range_dense_fused_result(tmp_path: Path) -> None:
     fixture = tmp_path / "dense-fused-overflow.json"
     fixture.write_text(json.dumps(payload), encoding="utf-8")
 
-    result = _run_cli("--emit-mlir", "--fuse-bias-relu", fixture)
+    result = _run_cli("--emit-mlir", "--fuse-bias-relu", *abi_flags, fixture)
 
     assert result.returncode == 2, result.stdout
     assert result.stdout == ""
@@ -432,12 +459,19 @@ def test_fused_epilogue_api_uses_shapes_and_connections_not_source_names() -> No
     }
 
     module = emit_matmul_bias_relu_mlir(payload)
-
+    assert module == emit_matmul_bias_relu_mlir(payload, destination_buffer=False)
     assert (
         "@matmul_bias_relu(%lhs: tensor<1x2xf32>, %rhs: tensor<2x3xf32>, %bias: tensor<3xf32>)"
         " -> tensor<1x3xf32>"
     ) in module
     assert "!" not in module
+
+    into = emit_matmul_bias_relu_mlir(payload, destination_buffer=True)
+    assert (
+        "@matmul_bias_relu_into(%lhs: memref<1x2xf32>, %rhs: memref<2x3xf32>, "
+        "%bias: memref<3xf32>, %dest: memref<1x3xf32>) {"
+    ) in into
+    assert "!" not in into
 
 
 @pytest.mark.parametrize(
@@ -459,6 +493,34 @@ def test_cli_rejects_invalid_fused_epilogue_flags(flags: tuple[str, ...], diagno
     assert result.stderr.splitlines()[-1].endswith(f"error: {diagnostic}")
 
 
+@pytest.mark.parametrize(
+    ("flags", "diagnostic"),
+    [
+        ((), "--destination-buffer requires --emit-mlir and --fuse-bias-relu"),
+        (("--emit-mlir",), "--destination-buffer requires --emit-mlir and --fuse-bias-relu"),
+        (("--fuse-bias-relu",), "--fuse-bias-relu requires --emit-mlir"),
+        (
+            ("--emit-mlir", "--fuse-bias-relu", "--f"),
+            "--fuse-bias-relu cannot be combined with --flatten-shared-rhs",
+        ),
+    ],
+    ids=["alone", "missing-fusion", "missing-emission", "flatten-prefix-conflict"],
+)
+def test_cli_rejects_invalid_destination_buffer_flags(flags: tuple[str, ...], diagnostic: str) -> None:
+    result = _run_cli(*flags, "--destination-buffer", EPILOGUE_FIXTURE)
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert result.stderr.splitlines()[-1].endswith(f"error: {diagnostic}")
+
+
+@pytest.mark.parametrize("prefix", ["--d", "--dest"])
+def test_cli_destination_buffer_requires_full_flag(prefix: str) -> None:
+    result = _run_cli("--e", "--fu", prefix, EPILOGUE_FIXTURE)
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert result.stderr.splitlines()[-1].endswith(f"error: unrecognized arguments: {prefix}")
+
+
 FUSED_EPILOGUE_ERRORS = {
     "singleton-bias": "fused epilogue requires an exact rank-1 bias shape [N] matching RHS columns",
     "rank-two-bias": "fused epilogue requires an exact rank-1 bias shape [N] matching RHS columns",
@@ -475,8 +537,11 @@ FUSED_EPILOGUE_ERRORS = {
 }
 
 
+@pytest.mark.parametrize("abi_flags", FUSED_ABIS)
 @pytest.mark.parametrize("case", FUSED_EPILOGUE_ERRORS)
-def test_cli_rejects_unsupported_fused_epilogue(tmp_path: Path, case: str) -> None:
+def test_cli_rejects_unsupported_fused_epilogue(
+    tmp_path: Path, case: str, abi_flags: tuple[str, ...]
+) -> None:
     payload = json.loads(EPILOGUE_FIXTURE.read_text(encoding="utf-8"))
     match case:
         case "singleton-bias":
@@ -510,7 +575,7 @@ def test_cli_rejects_unsupported_fused_epilogue(tmp_path: Path, case: str) -> No
     fixture = tmp_path / f"{case}.json"
     fixture.write_text(json.dumps(payload), encoding="utf-8")
 
-    result = _run_cli("--emit-mlir", "--fuse-bias-relu", fixture)
+    result = _run_cli("--emit-mlir", "--fuse-bias-relu", *abi_flags, fixture)
 
     assert result.returncode == 2
     assert result.stdout == ""

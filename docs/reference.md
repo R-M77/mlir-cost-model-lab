@@ -250,8 +250,30 @@ The bufferization regression test checks that this example produces one
 19.1.7 and the options above. These IR counts do not imply a speedup or a
 general memory guarantee.
 
+#### Caller-owned destination buffer
+
+Use the full `--destination-buffer` flag with both `--emit-mlir` and
+`--fuse-bias-relu`, or pass `destination_buffer=True` to
+`emit_matmul_bias_relu_mlir(payload)`. The default is `False`; graph validation
+and the tensor-returning ABI are unchanged. The opt-in ABI, in MLIR type
+notation (`M`, `K`, and `N` are static dimensions), is:
+
+```text
+matmul_bias_relu_into(memref<MxKxf32>, memref<KxNxf32>, memref<Nxf32>, memref<MxNxf32>) -> void
+```
+
+The arguments are LHS, RHS, column bias, and destination, in that order. All
+have dense identity layout. The caller must supply a writable destination of
+the required shape, with storage disjoint from every input, and retain
+ownership of it. There is no runtime alias check. The function zero-fills the
+destination, accumulates the matmul into it, then applies the same
+post-reduction column bias and ReLU in place. With the LLVM 19.1.7 pass above,
+the standalone destination-buffer example has zero `memref.alloc` and zero
+`memref.copy` operations; this excludes caller storage and is not a performance
+claim.
+
 The opt-in LLVM 19 CPU tests check all 16 outputs for each batched form and all
-8 for the dense bias/ReLU fixture against independent Python references. Each
+8 for each dense bias/ReLU ABI against independent Python references. Each
 test detects two incorrect expected values even when their sum is unchanged.
 See the [README](../README.md#verify-the-emitted-mlir-on-a-cpu) for how to run them.
 

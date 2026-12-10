@@ -134,6 +134,23 @@ With LLVM 19.1.7, this example and pass configuration produce one
 `memref.alloc` operation and no `memref.copy` operations. This is an IR
 operation count, not a speedup claim or a general memory guarantee.
 
+To write into a caller-owned buffer instead, use both existing emission flags
+and add `--destination-buffer`:
+
+```bash
+python -m cost_model --emit-mlir --fuse-bias-relu --destination-buffer examples/matmul_bias_relu.json
+```
+
+This emits a separate, void-returning function, `matmul_bias_relu_into`, with
+four dense static `f32` memref arguments in order: LHS, RHS, column bias, and
+destination. The caller provides and owns a writable identity-layout
+destination of shape `[M, N]` that does not overlap any input. The kernel
+overwrites its initial contents with zero before the matmul and applies bias
+and ReLU after the reduction in the same buffer. The same LLVM 19.1.7 pass
+above reports no `memref.alloc` or `memref.copy` in this standalone kernel.
+Caller allocations are outside that count. No runtime alias checks are
+provided; the default tensor-returning function is unchanged.
+
 ### Verify the emitted MLIR on a CPU
 
 Point `MLIR_LLVM19_BIN` to the absolute `bin` directory of a trusted
@@ -144,10 +161,11 @@ MLIR_LLVM19_BIN=/path/to/llvm-19/bin python -m pytest -q tests/test_mlir_cpu_exe
 ```
 
 The tests check all results against independent Python references: 16 elements
-for each batched form and 8 for the dense bias/ReLU fixture. Each check detects
+for each batched form and 8 for each dense bias/ReLU ABI. Each check detects
 two deliberately incorrect values even when the sum is unchanged. The epilogue
 fixture checks both clamped and positive outputs and includes a cancellation case
 that distinguishes post-reduction bias from seeding the accumulator with bias.
+The destination-buffer harness pre-fills the caller's buffer with nonzero data.
 With `MLIR_LLVM19_BIN` unset, pytest skips the native cases; an explicitly
 configured but unusable toolchain fails.
 

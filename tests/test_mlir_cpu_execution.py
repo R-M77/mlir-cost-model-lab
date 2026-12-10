@@ -39,6 +39,7 @@ RHS = (
 )
 LHS_TYPE = "tensor<2x2x3xf32>"
 RESULT_TYPE = "tensor<2x2x4xf32>"
+FUSED_ABIS = [pytest.param(False, id="tensor"), pytest.param(True, id="destination")]
 
 
 def _run(
@@ -125,6 +126,8 @@ def _append_checker(
     expected: Sequence[float],
     indices: Iterable[tuple[int, ...]],
     result_type: str,
+    *,
+    destination_buffer: bool = False,
 ) -> str:
     # Insert a sibling function without changing the CLI-emitted function.
     assert emitted.endswith("\n}\n"), "expected a complete emitted MLIR module"
@@ -134,11 +137,12 @@ def _append_checker(
             *(f"    %i{i} = arith.constant {i} : index" for i in range(4)),
         ]
     )
+    read = "memref.load" if destination_buffer else "tensor.extract"
     for n, (index, value) in enumerate(zip(indices, expected, strict=True), 1):
         subscripts = ", ".join(f"%i{i}" for i in index)
         lines.extend(
             (
-                f"    %got{n} = tensor.extract %actual[{subscripts}] : {result_type}",
+                f"    %got{n} = {read} %actual[{subscripts}] : {result_type}",
                 f"    %want{n} = arith.constant {float(value)} : f32",
                 # Unordered-or-not-equal also flags NaN results.
                 f"    %diff{n} = arith.cmpf une, %got{n}, %want{n} : f32",
@@ -189,18 +193,25 @@ def test_batched_matmul_cpu_execution(
     assert result.strip() == str(expected_mismatches), f"CPU runner mismatch count: {result!r}"
 
 
-def test_fused_bias_relu_bufferizes_in_place(tmp_path: Path) -> None:
-    opt, _ = _llvm19_tools(tmp_path)
-    emitted = _run(
+def _emit_fused_bias_relu(cwd: Path, *, destination_buffer: bool) -> str:
+    options = ["--destination-buffer"] if destination_buffer else []
+    return _run(
         [
-            sys.executable, "-m", "cost_model", "--emit-mlir", "--fuse-bias-relu",
+            sys.executable, "-m", "cost_model", "--emit-mlir", "--fuse-bias-relu", *options,
             REPO_ROOT / "examples" / "matmul_bias_relu.json",
         ],
-        cwd=tmp_path,
+        cwd=cwd,
         env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")},
     )
+
+
+@pytest.mark.parametrize("destination_buffer", FUSED_ABIS)
+def test_fused_bias_relu_bufferizes_in_place(tmp_path: Path, destination_buffer: bool) -> None:
+    opt, _ = _llvm19_tools(tmp_path)
+    emitted = _emit_fused_bias_relu(tmp_path, destination_buffer=destination_buffer)
+    # Inspect the standalone kernel so caller-side allocations cannot affect the count.
     bufferized = _run([opt, LOWERING_PASSES[0]], cwd=tmp_path, stdin=emitted)
-    assert len(re.findall(r"\bmemref\.alloc\b", bufferized)) == 1
+    assert len(re.findall(r"\bmemref\.alloc\b", bufferized)) == (0 if destination_buffer else 1)
     assert not re.search(r"\bmemref\.copy\b", bufferized)
 
 
@@ -215,20 +226,16 @@ def _dot_f32(row: tuple[float, ...], column: tuple[float, ...], initial: float =
     return result
 
 
+@pytest.mark.parametrize("destination_buffer", FUSED_ABIS)
 @pytest.mark.parametrize(
     "expected_mismatches",
     [pytest.param(0, id="reference"), pytest.param(2, id="same-sum-wrong-oracle")],
 )
-def test_fused_bias_relu_cpu_execution(tmp_path: Path, expected_mismatches: int) -> None:
+def test_fused_bias_relu_cpu_execution(
+    tmp_path: Path, expected_mismatches: int, destination_buffer: bool
+) -> None:
     opt, runner = _llvm19_tools(tmp_path)
-    emitted = _run(
-        [
-            sys.executable, "-m", "cost_model", "--emit-mlir", "--fuse-bias-relu",
-            REPO_ROOT / "examples" / "matmul_bias_relu.json",
-        ],
-        cwd=tmp_path,
-        env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")},
-    )
+    emitted = _emit_fused_bias_relu(tmp_path, destination_buffer=destination_buffer)
     lhs = ((1.0, -1.0, 0.5), (-1.0, 1.0, 2.0))
     rhs = (
         (16777216.0, -2.0, 0.0, 3.0),
@@ -253,18 +260,43 @@ def test_fused_bias_relu_cpu_execution(tmp_path: Path, expected_mismatches: int)
         expected[3] -= 1.0
         assert sum(expected) == original_sum
 
-    lhs_type, rhs_type, bias_type, result_type = (
-        "tensor<2x3xf32>", "tensor<3x4xf32>", "tensor<4xf32>", "tensor<2x4xf32>"
+    container = "memref" if destination_buffer else "tensor"
+    inputs = (
+        ("lhs", f"{container}<2x3xf32>", lhs),
+        ("rhs", f"{container}<3x4xf32>", rhs),
+        ("bias", f"{container}<4xf32>", bias),
     )
-    lines = [
-        "  func.func @main() -> i32 {",
-        f"    %lhs = arith.constant dense<{json.dumps(lhs)}> : {lhs_type}",
-        f"    %rhs = arith.constant dense<{json.dumps(rhs)}> : {rhs_type}",
-        f"    %bias = arith.constant dense<{json.dumps(bias)}> : {bias_type}",
-        "    %actual = func.call @matmul_bias_relu(%lhs, %rhs, %bias)"
-        f" : ({lhs_type}, {rhs_type}, {bias_type}) -> {result_type}",
-    ]
-    checked_mlir = _append_checker(emitted, lines, expected, product(range(2), range(4)), result_type)
+    input_types = ", ".join(type_ for _, type_, _ in inputs)
+    result_type = f"{container}<2x4xf32>"
+    if destination_buffer:
+        lines = [
+            *(
+                f'  memref.global "private" constant @{name} : {type_} = dense<{json.dumps(values)}>'
+                for name, type_, values in inputs
+            ),
+            "  func.func @main() -> i32 {",
+            *(f"    %{name} = memref.get_global @{name} : {type_}" for name, type_, _ in inputs),
+            f"    %actual = memref.alloca() : {result_type}",
+            # A nonzero sentinel catches accidentally accumulating onto caller data.
+            "    %sentinel = arith.constant 37.0 : f32",
+            f"    linalg.fill ins(%sentinel : f32) outs(%actual : {result_type})",
+            "    func.call @matmul_bias_relu_into(%lhs, %rhs, %bias, %actual)"
+            f" : ({input_types}, {result_type}) -> ()",
+        ]
+    else:
+        lines = [
+            "  func.func @main() -> i32 {",
+            *(
+                f"    %{name} = arith.constant dense<{json.dumps(values)}> : {type_}"
+                for name, type_, values in inputs
+            ),
+            "    %actual = func.call @matmul_bias_relu(%lhs, %rhs, %bias)"
+            f" : ({input_types}) -> {result_type}",
+        ]
+    checked_mlir = _append_checker(
+        emitted, lines, expected, product(range(2), range(4)), result_type,
+        destination_buffer=destination_buffer,
+    )
     lowered = _run([opt, *LOWERING_PASSES], cwd=tmp_path, stdin=checked_mlir)
     result = _run([runner, "-e", "main", "--entry-point-result=i32"], cwd=tmp_path, stdin=lowered)
     assert result.strip() == str(expected_mismatches), f"CPU runner mismatch count: {result!r}"
