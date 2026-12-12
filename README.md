@@ -160,14 +160,44 @@ LLVM 19 installation with working `mlir-opt` and `mlir-cpu-runner` executables:
 MLIR_LLVM19_BIN=/path/to/llvm-19/bin python -m pytest -q tests/test_mlir_cpu_execution.py
 ```
 
-The tests check all results against independent Python references: 16 elements
-for each batched form and 8 for each dense bias/ReLU ABI. Each check detects
+The runner tests check all results against independent Python references: 16
+elements for each batched form and 8 for each fused form. Each check detects
 two deliberately incorrect values even when the sum is unchanged. The epilogue
 fixture checks both clamped and positive outputs and includes a cancellation case
 that distinguishes post-reduction bias from seeding the accumulator with bias.
 The destination-buffer harness pre-fills the caller's buffer with nonzero data.
-With `MLIR_LLVM19_BIN` unset, pytest skips the native cases; an explicitly
+With `MLIR_LLVM19_BIN` unset, pytest skips the runner cases; an explicitly
 configured but unusable toolchain fails.
+
+### Call the destination-buffer kernel from C (LLVM 19)
+
+Add the exact flag `--emit-c-interface` to destination-buffer emission. It
+adds only `llvm.emit_c_interface` to the existing void MLIR function. LLVM 19
+lowering generates `_mlir_ciface_matmul_bias_relu_into`; the emitter does not
+write a wrapper itself. In Python, pass `c_interface=True` together with
+`destination_buffer=True` to `emit_matmul_bias_relu_mlir`.
+
+From the repository root in the activated environment with `.[test]` installed:
+
+```bash
+env -u PYTHONPATH python -m cost_model --emit-mlir --fuse-bias-relu \
+  --destination-buffer --emit-c-interface examples/matmul_bias_relu.json
+
+MLIR_LLVM19_BIN=/path/to/llvm-19/bin MLIR_C_ABI_TEST=1 \
+  env -u PYTHONPATH python -m pytest -q \
+  tests/test_mlir_cpu_execution.py::test_fused_bias_relu_c_interface_native
+```
+
+The opt-in test needs working LLVM 19 `mlir-opt`, `mlir-translate`, and `llc`,
+plus a native C compiler/linker (`cc` on `PATH`). It lowers the installed CLI's
+output, links the object with `tests/fixtures/matmul_bias_relu_c_interface.c`,
+and runs the executable. The caller passes pointers to rank-2, rank-2, rank-1,
+and rank-2 memref descriptors, in that order, with `intptr_t` metadata, zero
+offsets, and dense row-major strides. The fixture verifies all eight outputs in
+a nonzero-initialized, non-overlapping destination and checks that a wrong
+expected cell makes the executable fail. This is a native correctness check for
+the static dense `f32` example, not a guarantee for arbitrary strides, aliasing,
+other LLVM versions, or performance.
 
 ## Run tests and regression gates
 

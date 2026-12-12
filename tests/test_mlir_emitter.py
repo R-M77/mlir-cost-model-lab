@@ -23,7 +23,11 @@ RANK2_FIXTURE = REPO_ROOT / "examples" / "matmul_lowering.json"
 RANK3_FIXTURE = REPO_ROOT / "examples" / "rank3_matmul.json"
 SHARED_RHS_FIXTURE = REPO_ROOT / "examples" / "shared_rhs_matmul.json"
 EPILOGUE_FIXTURE = REPO_ROOT / "examples" / "matmul_bias_relu.json"
-FUSED_ABIS = [pytest.param((), id="tensor"), pytest.param(("--destination-buffer",), id="destination")]
+FUSED_ABIS = [
+    pytest.param((), id="tensor"),
+    pytest.param(("--destination-buffer",), id="destination"),
+    pytest.param(("--destination-buffer", "--emit-c-interface"), id="c-interface"),
+]
 
 
 def _run_cli(*args: str | Path) -> subprocess.CompletedProcess[str]:
@@ -421,6 +425,57 @@ def test_cli_emits_fused_bias_relu_into_destination_buffer() -> None:
   }
 }
 """
+
+
+def test_cli_and_api_request_only_the_llvm_c_interface_attribute() -> None:
+    flags = ("--emit-mlir", "--fuse-bias-relu", "--destination-buffer")
+    plain = _run_cli(*flags, EPILOGUE_FIXTURE)
+    requested = _run_cli(*flags, "--emit-c-interface", EPILOGUE_FIXTURE)
+    assert plain.returncode == requested.returncode == 0, requested.stderr
+    assert plain.stderr == requested.stderr == ""
+    assert requested.stdout == plain.stdout.replace(
+        ") {\n", ") attributes {llvm.emit_c_interface} {\n", 1
+    )
+    payload = json.loads(EPILOGUE_FIXTURE.read_text(encoding="utf-8"))
+    assert emit_matmul_bias_relu_mlir(payload, destination_buffer=True, c_interface=True) == requested.stdout
+    assert emit_matmul_bias_relu_mlir(payload, destination_buffer=True, c_interface=False) == plain.stdout
+    assert emit_matmul_bias_relu_mlir(payload, c_interface=False) == emit_matmul_bias_relu_mlir(payload)
+
+
+def test_fused_epilogue_api_c_interface_requires_destination() -> None:
+    payload = json.loads(EPILOGUE_FIXTURE.read_text(encoding="utf-8"))
+    with pytest.raises(MatmulMlirEmissionError, match="C interface requires destination_buffer=True"):
+        emit_matmul_bias_relu_mlir(payload, c_interface=True)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [(), (EPILOGUE_FIXTURE,), ("--emit-mlir", "--fuse-bias-relu", EPILOGUE_FIXTURE)],
+    ids=["alone", "graph", "tensor"],
+)
+def test_cli_c_interface_requires_destination(args: tuple[str | Path, ...]) -> None:
+    result = _run_cli("--emit-c-interface", *args)
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert result.stderr.splitlines()[-1].endswith("error: --emit-c-interface requires --destination-buffer")
+
+
+@pytest.mark.parametrize("prefix", ["--emit-c", "--emit-c-interfac"])
+def test_cli_c_interface_requires_full_flag(prefix: str) -> None:
+    result = _run_cli("--emit", "--fuse-bias-relu", "--destination-buffer", prefix, EPILOGUE_FIXTURE)
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert result.stderr.splitlines()[-1].endswith(f"error: unrecognized arguments: {prefix}")
+
+
+@pytest.mark.parametrize("destination", [(), ("--destination-buffer",)], ids=["tensor", "destination"])
+def test_cli_preserves_legacy_emit_prefix(destination: tuple[str, ...]) -> None:
+    args = ("--fuse-bias-relu", *destination, EPILOGUE_FIXTURE)
+    exact = _run_cli("--emit-mlir", *args)
+    legacy = _run_cli("--emit", *args)
+    assert exact.returncode == legacy.returncode == 0, legacy.stderr
+    assert exact.stderr == legacy.stderr == ""
+    assert exact.stdout == legacy.stdout
 
 
 @pytest.mark.parametrize("abi_flags", FUSED_ABIS)

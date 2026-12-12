@@ -16,6 +16,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LLVM_BIN_ENV = "MLIR_LLVM19_BIN"
+C_ABI_ENV = "MLIR_C_ABI_TEST"
 LOWERING_PASSES = (
     # The check uses dense tensors. Give the bufferized function boundaries a
     # known contiguous layout so collapse_shape can lower without memrefCopy.
@@ -48,6 +49,7 @@ def _run(
     cwd: Path,
     stdin: str = "",
     env: dict[str, str] | None = None,
+    expected_status: int = 0,
 ) -> str:
     label = " ".join(map(str, command))
     try:
@@ -65,7 +67,7 @@ def _run(
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise AssertionError(f"could not run {label}: {exc}") from exc
-    assert result.returncode == 0, (
+    assert result.returncode == expected_status, (
         f"{label} exited with status {result.returncode}:\n{result.stderr}{result.stdout}"
     )
     return result.stdout
@@ -74,19 +76,30 @@ def _run(
 def _llvm19_tools(cwd: Path) -> tuple[Path, Path]:
     if LLVM_BIN_ENV not in os.environ:
         pytest.skip(f"set {LLVM_BIN_ENV} to opt into LLVM 19 CPU execution")
+    bin_dir = _llvm19_bin_dir()
+    return (
+        _require_llvm19_tool(bin_dir, "mlir-opt", cwd=cwd),
+        _require_llvm19_tool(bin_dir, "mlir-cpu-runner", cwd=cwd),
+    )
+
+
+def _llvm19_bin_dir() -> Path:
     bin_dir = Path(os.environ[LLVM_BIN_ENV])
     if not bin_dir.is_absolute():
         pytest.fail(f"{LLVM_BIN_ENV} must be an absolute LLVM 19 bin directory", pytrace=False)
-    opt, runner = bin_dir / "mlir-opt", bin_dir / "mlir-cpu-runner"
-    for tool in (opt, runner):
-        if not tool.is_file() or not os.access(tool, os.X_OK):
-            pytest.fail(f"{LLVM_BIN_ENV} requires an executable at {tool}", pytrace=False)
-        version = _run([tool, "--version"], cwd=cwd).strip()
-        major = re.search(r"\bLLVM version (\d+)\b", version)
-        if major is None or major[1] != "19":
-            first_line = version.partition("\n")[0]
-            pytest.fail(f"{tool} must report LLVM version 19; got {first_line!r}", pytrace=False)
-    return opt, runner
+    return bin_dir
+
+
+def _require_llvm19_tool(bin_dir: Path, name: str, *, cwd: Path) -> Path:
+    tool = bin_dir / name
+    if not tool.is_file() or not os.access(tool, os.X_OK):
+        pytest.fail(f"{LLVM_BIN_ENV} requires an executable at {tool}", pytrace=False)
+    version = _run([tool, "--version"], cwd=cwd).strip()
+    major = re.search(r"\bLLVM version (\d+)\b", version)
+    if major is None or major[1] != "19":
+        first_line = version.partition("\n")[0]
+        pytest.fail(f"{tool} must report LLVM version 19; got {first_line!r}", pytrace=False)
+    return tool
 
 
 def _reference(shared_rhs: bool) -> list[int]:
@@ -191,6 +204,43 @@ def test_batched_matmul_cpu_execution(
     result = _run([runner, "-e", "main", "--entry-point-result=i32"], cwd=tmp_path, stdin=lowered)
     # The runner prints the entry point's result; its process exit status is separate.
     assert result.strip() == str(expected_mismatches), f"CPU runner mismatch count: {result!r}"
+
+
+def test_fused_bias_relu_c_interface_native(tmp_path: Path) -> None:
+    if os.environ.get(C_ABI_ENV) != "1":
+        pytest.skip(f"set {C_ABI_ENV}=1 to opt into the native C ABI check")
+    if LLVM_BIN_ENV not in os.environ:
+        pytest.fail(f"{C_ABI_ENV}=1 requires {LLVM_BIN_ENV}", pytrace=False)
+    bin_dir = _llvm19_bin_dir()
+    opt = _require_llvm19_tool(bin_dir, "mlir-opt", cwd=tmp_path)
+    translate = _require_llvm19_tool(bin_dir, "mlir-translate", cwd=tmp_path)
+    llc = _require_llvm19_tool(bin_dir, "llc", cwd=tmp_path)
+
+    # Exercise the installed module, not a source-tree PYTHONPATH override.
+    assert not tmp_path.is_relative_to(REPO_ROOT), "use a pytest temp directory outside the checkout"
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    emitted = _run(
+        [
+            sys.executable, "-B", "-m", "cost_model", "--emit-mlir", "--fuse-bias-relu",
+            "--destination-buffer", "--emit-c-interface",
+            REPO_ROOT / "examples" / "matmul_bias_relu.json",
+        ],
+        cwd=tmp_path,
+        env=env,
+    )
+    lowered = _run([opt, *LOWERING_PASSES], cwd=tmp_path, stdin=emitted)
+    llvm_ir = _run([translate, "--mlir-to-llvmir"], cwd=tmp_path, stdin=lowered)
+    obj = tmp_path / "matmul_bias_relu.o"
+    _run([llc, "-filetype=obj", "-o", obj], cwd=tmp_path, stdin=llvm_ir)
+
+    exe = tmp_path / "check_matmul_bias_relu"
+    fixture = REPO_ROOT / "tests" / "fixtures" / "matmul_bias_relu_c_interface.c"
+    _run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", fixture, obj, "-lm", "-o", exe], cwd=tmp_path)
+    assert _run([exe], cwd=tmp_path) == ""
+    assert _run([exe, "--wrong-expected-cell"], cwd=tmp_path, expected_status=1) == (
+        "cell [1,3]: expected 4, got 3\n"
+    )
 
 
 def _emit_fused_bias_relu(cwd: Path, *, destination_buffer: bool) -> str:

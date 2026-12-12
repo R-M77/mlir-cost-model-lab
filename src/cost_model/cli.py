@@ -331,11 +331,11 @@ def _budget_diagnostic(violations: list[dict[str, Any]]) -> str:
 
 class _ArgumentParser(argparse.ArgumentParser):
     def _get_option_tuples(self, option_string: str):
-        # Exact matches are handled before prefix matching. Keep the new flag
-        # exact-only so it doesn't turn previously unknown prefixes into flags.
+        # Exact matches are handled before prefix matching. Keep these options
+        # out of prefix matching so legacy abbreviations like --emit still work.
         return [
             match for match in super()._get_option_tuples(option_string)
-            if match[1] != "--destination-buffer"
+            if match[1] not in {"--destination-buffer", "--emit-c-interface"}
         ]
 
 
@@ -420,6 +420,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="emit the fused result into a caller-owned memref",
     )
     parser.add_argument(
+        "--emit-c-interface",
+        action="store_true",
+        help="request an LLVM C interface (requires --destination-buffer)",
+    )
+    parser.add_argument(
         "--lowering-mode",
         choices=("scalar", "tiled"),
         default="scalar",
@@ -451,6 +456,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--fuse-bias-relu cannot be combined with --flatten-shared-rhs")
     if args.destination_buffer and not (args.emit_mlir and args.fuse_bias_relu):
         parser.error("--destination-buffer requires --emit-mlir and --fuse-bias-relu")
+    if args.emit_c_interface and not args.destination_buffer:
+        parser.error("--emit-c-interface requires --destination-buffer")
     if args.emit_mlir:
         if args.graph is None or args.benchmark is not None:
             parser.error("--emit-mlir requires a single graph path")
@@ -497,7 +504,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 payload = _load_graph_payload(args.graph)
                 if args.fuse_bias_relu:
                     module = emit_matmul_bias_relu_mlir(
-                        payload, destination_buffer=args.destination_buffer
+                        payload,
+                        destination_buffer=args.destination_buffer,
+                        c_interface=args.emit_c_interface,
                     )
                 else:
                     module = emit_matmul_mlir(payload, flatten_shared_rhs=args.flatten_shared_rhs)

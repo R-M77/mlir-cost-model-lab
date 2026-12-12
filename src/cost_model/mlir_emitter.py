@@ -148,13 +148,16 @@ def emit_matmul_mlir(payload: Mapping[str, Any], *, flatten_shared_rhs: bool = F
 
 
 def emit_matmul_bias_relu_mlir(
-    payload: Mapping[str, Any], *, destination_buffer: bool = False
+    payload: Mapping[str, Any], *, destination_buffer: bool = False, c_interface: bool = False
 ) -> str:
     """Emit a rank-2 f32 matmul followed by a column-bias and ReLU epilogue.
 
     With destination_buffer=True, overwrite a caller-owned writable memref
     of the result shape and identity layout, disjoint from all inputs.
+    With c_interface=True, also request LLVM's generated C wrapper for that ABI.
     """
+    if c_interface and not destination_buffer:
+        raise MatmulMlirEmissionError("C interface requires destination_buffer=True")
     graph = parse_graph(payload)
     if tuple(op.kind for op in graph.operations) != ("matmul", "add", "relu"):
         raise MatmulMlirEmissionError("fused epilogue requires exactly matmul, add, and relu in order")
@@ -207,9 +210,10 @@ def emit_matmul_bias_relu_mlir(
     )
     if destination_buffer:
         destination = f"outs(%dest : {result_type})"
+        attributes = " attributes {llvm.emit_c_interface}" if c_interface else ""
         return (
             "module {\n"
-            f"  func.func @matmul_bias_relu_into({arguments}, %dest: {result_type}) {{\n"
+            f"  func.func @matmul_bias_relu_into({arguments}, %dest: {result_type}){attributes} {{\n"
             "    %zero = arith.constant 0.0 : f32\n"
             f"    linalg.fill ins(%zero : f32) {destination}\n"
             f"    linalg.matmul {matmul_inputs} {destination}\n"
