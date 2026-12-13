@@ -2,6 +2,9 @@
 #include <stdio.h>
 #include <string.h>
 
+_Static_assert(INTPTR_MAX == INT64_MAX,
+               "LLVM 19 C interface fixture requires a 64-bit native target (i64 metadata)");
+
 /* Dense static memrefs for the LLVM 19 native C interface. */
 typedef struct {
     float *allocated;

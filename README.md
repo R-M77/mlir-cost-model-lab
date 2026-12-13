@@ -189,11 +189,14 @@ MLIR_LLVM19_BIN=/path/to/llvm-19/bin MLIR_C_ABI_TEST=1 \
 ```
 
 The opt-in test needs working LLVM 19 `mlir-opt`, `mlir-translate`, and `llc`,
-plus a native C compiler/linker (`cc` on `PATH`). It lowers the installed CLI's
-output, links the object with `tests/fixtures/matmul_bias_relu_c_interface.c`,
-and runs the executable. The caller passes pointers to rank-2, rank-2, rank-1,
-and rank-2 memref descriptors, in that order, with `intptr_t` metadata, zero
-offsets, and dense row-major strides. The fixture verifies all eight outputs in
+plus a C11 compiler/linker (`cc` on `PATH`) for a 64-bit native target. It lowers
+the installed CLI's output, links the object with
+`tests/fixtures/matmul_bias_relu_c_interface.c`, and runs the executable. The
+caller passes pointers to rank-2, rank-2, rank-1, and rank-2 memref descriptors,
+in that order, with `intptr_t` metadata, zero offsets, and dense row-major
+strides. The documented LLVM 19 lowering uses `i64` for descriptor offsets,
+sizes, and strides, so the fixture rejects targets with non-64-bit `intptr_t` at
+compile time. The fixture verifies all eight outputs in
 a nonzero-initialized, non-overlapping destination and checks that a wrong
 expected cell makes the executable fail. This is a native correctness check for
 the static dense `f32` example, not a guarantee for arbitrary strides, aliasing,
