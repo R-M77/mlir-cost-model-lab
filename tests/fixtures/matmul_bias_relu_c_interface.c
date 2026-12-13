@@ -5,7 +5,7 @@
 _Static_assert(INTPTR_MAX == INT64_MAX,
                "LLVM 19 C interface fixture requires a 64-bit native target (i64 metadata)");
 
-/* Dense static memrefs for the LLVM 19 native C interface. */
+/* Static-shape memrefs for the LLVM 19 native C interface. */
 typedef struct {
     float *allocated;
     float *aligned;
@@ -26,18 +26,37 @@ extern void _mlir_ciface_matmul_bias_relu_into(MemRef2D *lhs, MemRef2D *rhs,
                                               MemRef1D *bias, MemRef2D *dest);
 
 int main(int argc, char **argv) {
-    int wrong_expected_cell = argc == 2 && strcmp(argv[1], "--wrong-expected-cell") == 0;
-    if (argc != 1 && !wrong_expected_cell) {
+    enum { M = 2, K = 3, N = 4, CAPACITY = 20 };
+    int arg = 1;
+    int offset = 0;
+    int row_stride = N;
+    int span = M * N;
+    if (arg < argc && strcmp(argv[arg], "--padded-a") == 0) {
+        offset = 2;
+        row_stride = 6;
+        span = CAPACITY;
+        ++arg;
+    } else if (arg < argc && strcmp(argv[arg], "--padded-b") == 0) {
+        offset = 3;
+        row_stride = 9;
+        span = CAPACITY;
+        ++arg;
+    }
+    int wrong_expected_cell = arg < argc && strcmp(argv[arg], "--wrong-expected-cell") == 0;
+    if (arg + wrong_expected_cell != argc) {
         return 2;
     }
 
-    enum { M = 2, K = 3, N = 4 };
     float lhs[M * K] = {1.0f, -2.0f, 0.5f, -3.0f, 1.0f, 2.0f};
     float rhs[K * N] = {2.0f, -1.0f, 3.0f, 0.0f, -4.0f, 2.0f, 1.0f, 5.0f,
                         1.0f, 4.0f, -2.0f, -3.0f};
     float bias[N] = {1.5f, -2.0f, 0.5f, 4.0f};
-    float dest[M * N] = {37.0f, 37.0f, 37.0f, 37.0f, 37.0f, 37.0f, 37.0f, 37.0f};
+    const float sentinel = 37.0f;
+    float dest[CAPACITY];
     float expected[M * N];
+    for (int i = 0; i < span; ++i) {
+        dest[i] = sentinel;
+    }
 
     /* Independent reference before invoking the kernel, with exact f32 values. */
     for (int m = 0; m < M; ++m) {
@@ -57,17 +76,27 @@ int main(int argc, char **argv) {
     MemRef2D lhs_ref = {lhs, lhs, 0, {M, K}, {K, 1}};
     MemRef2D rhs_ref = {rhs, rhs, 0, {K, N}, {N, 1}};
     MemRef1D bias_ref = {bias, bias, 0, {N}, {1}};
-    MemRef2D dest_ref = {dest, dest, 0, {M, N}, {N, 1}};
+    MemRef2D dest_ref = {dest, dest, offset, {M, N}, {row_stride, 1}};
     _mlir_ciface_matmul_bias_relu_into(&lhs_ref, &rhs_ref, &bias_ref, &dest_ref);
 
     int mismatches = 0;
     for (int m = 0; m < M; ++m) {
         for (int n = 0; n < N; ++n) {
             int i = m * N + n;
-            if (dest[i] != expected[i]) {
-                printf("cell [%d,%d]: expected %g, got %g\n", m, n, expected[i], dest[i]);
+            float actual = dest[offset + m * row_stride + n];
+            if (actual != expected[i]) {
+                printf("cell [%d,%d]: expected %g, got %g\n", m, n, expected[i], actual);
                 ++mismatches;
             }
+        }
+    }
+    /* Check every prefix, inter-row gap, and suffix slot outside the result. */
+    for (int i = 0; i < span; ++i) {
+        int relative = i - offset;
+        int in_view = relative >= 0 && relative / row_stride < M && relative % row_stride < N;
+        if (!in_view && dest[i] != sentinel) {
+            printf("guard [%d]: expected %g, got %g\n", i, sentinel, dest[i]);
+            ++mismatches;
         }
     }
     return mismatches;

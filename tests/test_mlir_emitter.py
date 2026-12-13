@@ -30,10 +30,10 @@ FUSED_ABIS = [
 ]
 
 
-def _run_cli(*args: str | Path) -> subprocess.CompletedProcess[str]:
+def _run_cli(*args: str | Path, cwd: Path = REPO_ROOT) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, "-m", "cost_model", *args],
-        cwd=REPO_ROOT,
+        cwd=cwd,
         env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")},
         capture_output=True,
         text=True,
@@ -476,6 +476,71 @@ def test_cli_preserves_legacy_emit_prefix(destination: tuple[str, ...]) -> None:
     assert exact.returncode == legacy.returncode == 0, legacy.stderr
     assert exact.stderr == legacy.stderr == ""
     assert exact.stdout == legacy.stdout
+
+
+@pytest.mark.parametrize("c_interface", [False, True], ids=["memref", "c-interface"])
+def test_cli_and_api_change_only_the_strided_destination_type(c_interface: bool) -> None:
+    c_option = ("--emit-c-interface",) if c_interface else ()
+    abi = ("--destination-buffer", *c_option)
+    dense = _run_cli("--emit-mlir", "--fuse-bias-relu", *abi, EPILOGUE_FIXTURE)
+    strided = _run_cli("--emit", "--fuse-bias-relu", *abi, "--strided-destination", EPILOGUE_FIXTURE)
+    assert dense.returncode == strided.returncode == 0, strided.stderr
+    assert dense.stderr == strided.stderr == ""
+    dense_type = "memref<2x4xf32>"
+    strided_type = "memref<2x4xf32, strided<[?, 1], offset: ?>>"
+    assert dense.stdout.count(dense_type) == 4  # Signature, fill, matmul, and epilogue.
+    assert strided.stdout == dense.stdout.replace(dense_type, strided_type)
+    payload = json.loads(EPILOGUE_FIXTURE.read_text(encoding="utf-8"))
+    assert emit_matmul_bias_relu_mlir(
+        payload, destination_buffer=True, c_interface=c_interface, strided_destination=True
+    ) == strided.stdout
+    assert emit_matmul_bias_relu_mlir(
+        payload, destination_buffer=True, c_interface=c_interface, strided_destination=False
+    ) == dense.stdout
+
+
+def test_fused_epilogue_api_strided_destination_requires_destination_buffer() -> None:
+    payload = json.loads(EPILOGUE_FIXTURE.read_text(encoding="utf-8"))
+    with pytest.raises(MatmulMlirEmissionError, match="strided destination requires destination_buffer=True"):
+        emit_matmul_bias_relu_mlir(payload, strided_destination=True)
+
+
+@pytest.mark.parametrize("flags", [(), ("--emit-mlir", "--fuse-bias-relu")], ids=["alone", "tensor"])
+def test_cli_strided_destination_requires_destination_buffer(flags: tuple[str, ...]) -> None:
+    result = _run_cli(*flags, "--strided-destination", EPILOGUE_FIXTURE)
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert result.stderr.splitlines()[-1].endswith("error: --strided-destination requires --destination-buffer")
+
+
+@pytest.mark.parametrize("prefix", ["--strided", "--strided-destinatio"])
+def test_cli_strided_destination_requires_full_flag(prefix: str) -> None:
+    result = _run_cli("--emit", "--fuse-bias-relu", "--destination-buffer", prefix, EPILOGUE_FIXTURE)
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert result.stderr.splitlines()[-1].endswith(f"error: unrecognized arguments: {prefix}")
+
+
+def test_cli_preserves_escaped_strided_destination_filename(tmp_path: Path) -> None:
+    filename = "--strided-destination"
+    (tmp_path / filename).write_bytes(EPILOGUE_FIXTURE.read_bytes())
+    flags = ("--emit", "--fuse-bias-relu", "--destination-buffer")
+    dense = _run_cli(*flags, EPILOGUE_FIXTURE)
+    escaped = _run_cli(*flags, "--", filename, cwd=tmp_path)
+    assert dense.returncode == escaped.returncode == 0, escaped.stderr
+    assert dense.stderr == escaped.stderr == ""
+    assert escaped.stdout == dense.stdout
+
+
+def test_cli_strided_destination_preserves_malformed_graph_error(tmp_path: Path) -> None:
+    fixture = tmp_path / "malformed.json"
+    fixture.write_text("{", encoding="utf-8")
+    flags = ("--emit-mlir", "--fuse-bias-relu", "--destination-buffer")
+    dense = _run_cli(*flags, fixture)
+    strided = _run_cli(*flags, "--strided-destination", fixture)
+    assert dense.returncode == strided.returncode == 2
+    assert dense.stdout == strided.stdout == ""
+    assert dense.stderr == strided.stderr
 
 
 @pytest.mark.parametrize("abi_flags", FUSED_ABIS)

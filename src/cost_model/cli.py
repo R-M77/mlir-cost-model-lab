@@ -335,7 +335,7 @@ class _ArgumentParser(argparse.ArgumentParser):
         # out of prefix matching so legacy abbreviations like --emit still work.
         return [
             match for match in super()._get_option_tuples(option_string)
-            if match[1] not in {"--destination-buffer", "--emit-c-interface"}
+            if match[1] not in {"--destination-buffer", "--emit-c-interface", "--strided-destination"}
         ]
 
 
@@ -425,6 +425,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="request an LLVM C interface (requires --destination-buffer)",
     )
     parser.add_argument(
+        "--strided-destination",
+        action="store_true",
+        help="allow padded destination rows and an element offset (requires --destination-buffer)",
+    )
+    parser.add_argument(
         "--lowering-mode",
         choices=("scalar", "tiled"),
         default="scalar",
@@ -458,6 +463,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--destination-buffer requires --emit-mlir and --fuse-bias-relu")
     if args.emit_c_interface and not args.destination_buffer:
         parser.error("--emit-c-interface requires --destination-buffer")
+    if args.strided_destination and not args.destination_buffer:
+        parser.error("--strided-destination requires --destination-buffer")
     if args.emit_mlir:
         if args.graph is None or args.benchmark is not None:
             parser.error("--emit-mlir requires a single graph path")
@@ -507,6 +514,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         payload,
                         destination_buffer=args.destination_buffer,
                         c_interface=args.emit_c_interface,
+                        strided_destination=args.strided_destination,
                     )
                 else:
                     module = emit_matmul_mlir(payload, flatten_shared_rhs=args.flatten_shared_rhs)

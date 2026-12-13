@@ -51,6 +51,19 @@ def _run(
     env: dict[str, str] | None = None,
     expected_status: int = 0,
 ) -> str:
+    return _run_bytes(
+        command, cwd=cwd, stdin=stdin.encode(), env=env, expected_status=expected_status
+    ).decode(errors="replace")
+
+
+def _run_bytes(
+    command: list[str | Path],
+    *,
+    cwd: Path,
+    stdin: bytes = b"",
+    env: dict[str, str] | None = None,
+    expected_status: int = 0,
+) -> bytes:
     label = " ".join(map(str, command))
     try:
         result = subprocess.run(
@@ -59,16 +72,14 @@ def _run(
             input=stdin,
             env=env,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=30,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise AssertionError(f"could not run {label}: {exc}") from exc
     assert result.returncode == expected_status, (
-        f"{label} exited with status {result.returncode}:\n{result.stderr}{result.stdout}"
+        f"{label} exited with status {result.returncode}:\n"
+        f"{(result.stderr + result.stdout).decode(errors='replace')}"
     )
     return result.stdout
 
@@ -206,7 +217,8 @@ def test_batched_matmul_cpu_execution(
     assert result.strip() == str(expected_mismatches), f"CPU runner mismatch count: {result!r}"
 
 
-def test_fused_bias_relu_c_interface_native(tmp_path: Path) -> None:
+@pytest.mark.parametrize("strided_destination", [False, True], ids=["dense", "strided"])
+def test_fused_bias_relu_c_interface_native(tmp_path: Path, strided_destination: bool) -> None:
     if os.environ.get(C_ABI_ENV) != "1":
         pytest.skip(f"set {C_ABI_ENV}=1 to opt into the native C ABI check")
     if LLVM_BIN_ENV not in os.environ:
@@ -220,27 +232,31 @@ def test_fused_bias_relu_c_interface_native(tmp_path: Path) -> None:
     assert not tmp_path.is_relative_to(REPO_ROOT), "use a pytest temp directory outside the checkout"
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
-    emitted = _run(
+    env.pop("PYTHONHOME", None)
+    layout_options = ["--strided-destination"] if strided_destination else []
+    emitted = _run_bytes(
         [
             sys.executable, "-B", "-m", "cost_model", "--emit-mlir", "--fuse-bias-relu",
-            "--destination-buffer", "--emit-c-interface",
+            "--destination-buffer", "--emit-c-interface", *layout_options,
             REPO_ROOT / "examples" / "matmul_bias_relu.json",
         ],
         cwd=tmp_path,
         env=env,
     )
-    lowered = _run([opt, *LOWERING_PASSES], cwd=tmp_path, stdin=emitted)
-    llvm_ir = _run([translate, "--mlir-to-llvmir"], cwd=tmp_path, stdin=lowered)
+    lowered = _run_bytes([opt, *LOWERING_PASSES], cwd=tmp_path, stdin=emitted)
+    llvm_ir = _run_bytes([translate, "--mlir-to-llvmir"], cwd=tmp_path, stdin=lowered)
     obj = tmp_path / "matmul_bias_relu.o"
-    _run([llc, "-filetype=obj", "-o", obj], cwd=tmp_path, stdin=llvm_ir)
+    _run_bytes([llc, "-filetype=obj", "-o", obj], cwd=tmp_path, stdin=llvm_ir)
 
     exe = tmp_path / "check_matmul_bias_relu"
     fixture = REPO_ROOT / "tests" / "fixtures" / "matmul_bias_relu_c_interface.c"
     _run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", fixture, obj, "-lm", "-o", exe], cwd=tmp_path)
-    assert _run([exe], cwd=tmp_path) == ""
-    assert _run([exe, "--wrong-expected-cell"], cwd=tmp_path, expected_status=1) == (
-        "cell [1,3]: expected 4, got 3\n"
-    )
+    layouts = [("--padded-a",), ("--padded-b",)] if strided_destination else [()]
+    for layout in layouts:
+        assert _run([exe, *layout], cwd=tmp_path) == ""
+        assert _run([exe, *layout, "--wrong-expected-cell"], cwd=tmp_path, expected_status=1) == (
+            "cell [1,3]: expected 4, got 3\n"
+        )
 
 
 def _emit_fused_bias_relu(cwd: Path, *, destination_buffer: bool) -> str:

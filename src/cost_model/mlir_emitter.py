@@ -148,16 +148,25 @@ def emit_matmul_mlir(payload: Mapping[str, Any], *, flatten_shared_rhs: bool = F
 
 
 def emit_matmul_bias_relu_mlir(
-    payload: Mapping[str, Any], *, destination_buffer: bool = False, c_interface: bool = False
+    payload: Mapping[str, Any],
+    *,
+    destination_buffer: bool = False,
+    c_interface: bool = False,
+    strided_destination: bool = False,
 ) -> str:
     """Emit a rank-2 f32 matmul followed by a column-bias and ReLU epilogue.
 
     With destination_buffer=True, overwrite a caller-owned writable memref
-    of the result shape and identity layout, disjoint from all inputs.
+    of the static result shape, disjoint from all inputs. The default layout is
+    identity. With strided_destination=True, the caller instead provides a valid
+    view with a nonnegative element offset, row stride at least N, and unit
+    inner stride. The kernel does not validate the descriptor at runtime.
     With c_interface=True, also request LLVM's generated C wrapper for that ABI.
     """
     if c_interface and not destination_buffer:
         raise MatmulMlirEmissionError("C interface requires destination_buffer=True")
+    if strided_destination and not destination_buffer:
+        raise MatmulMlirEmissionError("strided destination requires destination_buffer=True")
     graph = parse_graph(payload)
     if tuple(op.kind for op in graph.operations) != ("matmul", "add", "relu"):
         raise MatmulMlirEmissionError("fused epilogue requires exactly matmul, add, and relu in order")
@@ -194,6 +203,9 @@ def emit_matmul_bias_relu_mlir(
     lhs_type, rhs_type, bias_type, result_type = (
         _shaped_f32_type(tensor, container) for tensor in (lhs, rhs, bias, product)
     )
+    if strided_destination:
+        rows, columns = product.shape
+        result_type = f"memref<{rows}x{columns}xf32, strided<[?, 1], offset: ?>>"
     arguments = f"%lhs: {lhs_type}, %rhs: {rhs_type}, %bias: {bias_type}"
     matmul_inputs = f"ins(%lhs, %rhs : {lhs_type}, {rhs_type})"
     epilogue_dest = "%dest" if destination_buffer else "%product"

@@ -151,6 +151,25 @@ above reports no `memref.alloc` or `memref.copy` in this standalone kernel.
 Caller allocations are outside that count. No runtime alias checks are
 provided; the default tensor-returning function is unchanged.
 
+### Write into a padded row-major destination
+
+Add the exact flag `--strided-destination` to `--destination-buffer` emission:
+
+```bash
+python -m cost_model --emit-mlir --fuse-bias-relu \
+  --destination-buffer --strided-destination examples/matmul_bias_relu.json
+```
+
+In Python, pass `strided_destination=True` with `destination_buffer=True`.
+Only the destination layout changes, to `memref<MxNxf32, strided<[?, 1], offset: ?>>`;
+the inputs stay dense and `--emit-c-interface` remains optional. `M` and `N`
+are static. The caller supplies a dynamic element offset `>= 0` and outer row
+stride `>= N`, with an inner stride of `1`. Element `[m, n]` is at
+`offset + m * row_stride + n` relative to the aligned pointer. The caller must
+provide a writable backing span and valid address arithmetic for the view, and
+keep the destination disjoint from the input buffers. The kernel does not
+validate the descriptor, backing span, or overlap at runtime.
+
 ### Verify the emitted MLIR on a CPU
 
 Point `MLIR_LLVM19_BIN` to the absolute `bin` directory of a trusted
@@ -172,7 +191,8 @@ configured but unusable toolchain fails.
 ### Call the destination-buffer kernel from C (LLVM 19)
 
 Add the exact flag `--emit-c-interface` to destination-buffer emission. It
-adds only `llvm.emit_c_interface` to the existing void MLIR function. LLVM 19
+adds only `llvm.emit_c_interface` to the void MLIR function for either
+destination layout. LLVM 19
 lowering generates `_mlir_ciface_matmul_bias_relu_into`; the emitter does not
 write a wrapper itself. In Python, pass `c_interface=True` together with
 `destination_buffer=True` to `emit_matmul_bias_relu_mlir`.
@@ -193,14 +213,16 @@ plus a C11 compiler/linker (`cc` on `PATH`) for a 64-bit native target. It lower
 the installed CLI's output, links the object with
 `tests/fixtures/matmul_bias_relu_c_interface.c`, and runs the executable. The
 caller passes pointers to rank-2, rank-2, rank-1, and rank-2 memref descriptors,
-in that order, with `intptr_t` metadata, zero offsets, and dense row-major
-strides. The documented LLVM 19 lowering uses `i64` for descriptor offsets,
+in that order, with `intptr_t` metadata. The inputs and default destination
+have zero offsets and dense row-major strides. With `--strided-destination`,
+the destination descriptor instead carries the offset and row stride described
+above. The documented LLVM 19 lowering uses `i64` for descriptor offsets,
 sizes, and strides, so the fixture rejects targets with non-64-bit `intptr_t` at
-compile time. The fixture verifies all eight outputs in
-a nonzero-initialized, non-overlapping destination and checks that a wrong
-expected cell makes the executable fail. This is a native correctness check for
-the static dense `f32` example, not a guarantee for arbitrary strides, aliasing,
-other LLVM versions, or performance.
+compile time. The fixture verifies all eight outputs in nonzero-initialized,
+non-overlapping destinations, checks every prefix, row-gap, and suffix slot
+for two padded layouts, and verifies that a wrong expected cell makes the
+executable exit with status `1`. This is an opt-in native correctness check
+for the static `f32` example and the documented LLVM 19 toolchain.
 
 ## Run tests and regression gates
 
