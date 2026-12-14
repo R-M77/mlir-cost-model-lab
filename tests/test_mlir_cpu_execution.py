@@ -51,9 +51,10 @@ def _run(
     env: dict[str, str] | None = None,
     expected_status: int = 0,
 ) -> str:
-    return _run_bytes(
+    output = _run_bytes(
         command, cwd=cwd, stdin=stdin.encode(), env=env, expected_status=expected_status
-    ).decode(errors="replace")
+    )
+    return output.decode(errors="replace").replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _run_bytes(
@@ -82,6 +83,18 @@ def _run_bytes(
         f"{(result.stderr + result.stdout).decode(errors='replace')}"
     )
     return result.stdout
+
+
+def test_text_runner_normalizes_newlines_and_preserves_raw_output(tmp_path: Path) -> None:
+    raw = b"first\r\nsecond\rthird\n"
+    command: list[str | Path] = [
+        sys.executable,
+        "-c",
+        f"import sys; sys.stdout.buffer.write({raw!r}); sys.exit(1)",
+    ]
+
+    assert _run_bytes(command, cwd=tmp_path, expected_status=1) == raw
+    assert _run(command, cwd=tmp_path, expected_status=1) == "first\nsecond\nthird\n"
 
 
 def _llvm19_tools(cwd: Path) -> tuple[Path, Path]:
