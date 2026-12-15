@@ -23,13 +23,14 @@ def _fixture_payload() -> dict[str, object]:
     return json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
 
 
-def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+def _run_cli(*args: str, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
     env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")}
     return subprocess.run(
         [sys.executable, "-m", "cost_model", *args],
         capture_output=True,
         text=True,
         check=False,
+        timeout=timeout,
         cwd=REPO_ROOT,
         env=env,
     )
@@ -173,6 +174,66 @@ def test_tiled_lowering_cli_accepts_mode_and_parameters() -> None:
     report = json.loads(result.stdout)
     assert report["after"]["representation"]["kind"] == "tiled_vectorized"
     assert report["after"]["totals"]["flops"] == report["before"]["totals"]["flops"]
+
+
+def test_tiled_lowering_cli_counts_large_partial_tiles(tmp_path: Path) -> None:
+    m, n, k = 120_001, 80_003, 64_007
+    tile_size, vector_width = 31, 8
+    payload = _fixture_payload()
+    payload["inputs"] = {
+        "lhs": {"shape": [m, k], "dtype": "f32"},
+        "rhs": {"shape": [k, n], "dtype": "f32"},
+    }
+    graph_path = tmp_path / "large_matmul.json"
+    graph_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    result = _run_cli(
+        "--lower-matmul", "--lowering-mode", "tiled",
+        "--tile-size", str(tile_size), "--vector-width", str(vector_width),
+        "--compact", str(graph_path), timeout=8,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    report = json.loads(result.stdout)
+    after = report["after"]
+    representation = after["representation"]
+
+    # Enumerate each axis separately, never the Cartesian product of tiles.
+    tiles = {
+        axis: [min(tile_size, extent - start) for start in range(0, extent, tile_size)]
+        for axis, extent in (("m", m), ("n", n), ("k", k))
+    }
+    n_groups = sum(len(range(0, cols, vector_width)) for cols in tiles["n"])
+    k_groups = sum(len(range(0, depth, vector_width)) for depth in tiles["k"])
+    assert representation["kind"] == "tiled_vectorized"
+    assert representation["tile_size"] == tile_size
+    assert representation["vector_width"] == vector_width
+    assert representation["tile_grid"] == {axis: len(sizes) for axis, sizes in tiles.items()}
+
+    flops = 2 * m * n * k
+    lhs_bytes, rhs_bytes, out_bytes = 4 * m * k, 4 * k * n, 4 * m * n
+    expected = [
+        ("init_accumulator_vectors", "zero", m * n_groups, 0, 0, 0),
+        ("load_lhs_tiles", "load", m * k_groups, 0, lhs_bytes, 0),
+        ("load_rhs_tiles", "load", k * n_groups, 0, rhs_bytes, 0),
+        ("vector_fma", "fma", m * k * n_groups, flops, 0, 0),
+        ("store_output_vectors", "store", m * n_groups, 0, 0, out_bytes),
+    ]
+    assert representation["body"] == [
+        {"name": name, "op": op, "count": count} for name, op, count, *_ in expected
+    ]
+    keys = ("name", "op", "count", "flops", "bytes_read", "bytes_written")
+    assert [tuple(op[key] for key in keys) for op in after["ops"]] == expected
+    assert after["totals"] == report["before"]["totals"]
+    assert after["operation_count"] == sum(item[2] for item in expected)
+    assert report["cost_delta"] == {
+        "flops": 0,
+        "bytes_read": 0,
+        "bytes_written": 0,
+        "logical_bytes": 0,
+        "operation_count": after["operation_count"] - 1,
+        "roofline": {"estimated_time_us": 0.0},
+    }
 
 
 def test_lowering_mode_requires_lowering_flag() -> None:

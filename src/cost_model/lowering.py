@@ -10,6 +10,7 @@ do not require materializing one object per scalar operation.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from operator import index
 from typing import Any
 
 from .estimator import _intensity, _roofline_metrics, _target_report, estimate_graph
@@ -27,6 +28,13 @@ _TILED_LOWERING_KIND = "tiled_vectorized"
 
 def _ceil_div(value: int, divisor: int) -> int:
     return (value + divisor - 1) // divisor
+
+
+def _tiled_lane_groups(extent: int, tile_size: int, vector_width: int) -> int:
+    full_tiles, tail = divmod(extent, tile_size)
+    return full_tiles * _ceil_div(tile_size, vector_width) + (
+        _ceil_div(tail, vector_width) if tail else 0
+    )
 
 
 def _lowered_roofline_metrics(
@@ -228,59 +236,37 @@ def _tiled_vectorized_representation(
     scalar_bytes = DTYPE_BYTES[lhs.dtype]
     output_elements = m * n
     reduction_terms = output_elements * k
-    zero_count = load_lhs_count = load_rhs_count = fma_count = store_count = 0
-    lhs_elements = rhs_elements = 0
 
-    for m0 in range(0, m, tile_size):
-        rows = min(tile_size, m - m0)
-        for n0 in range(0, n, tile_size):
-            cols = min(tile_size, n - n0)
-            zero_count += rows * _ceil_div(cols, vector_width)
-            store_count += rows * _ceil_div(cols, vector_width)
-    for m0 in range(0, m, tile_size):
-        rows = min(tile_size, m - m0)
-        for k0 in range(0, k, tile_size):
-            depth = min(tile_size, k - k0)
-            lhs_elements += rows * depth
-            load_lhs_count += rows * _ceil_div(depth, vector_width)
-    for k0 in range(0, k, tile_size):
-        depth = min(tile_size, k - k0)
-        for n0 in range(0, n, tile_size):
-            cols = min(tile_size, n - n0)
-            rhs_elements += depth * cols
-            load_rhs_count += depth * _ceil_div(cols, vector_width)
-    for m0 in range(0, m, tile_size):
-        rows = min(tile_size, m - m0)
-        for n0 in range(0, n, tile_size):
-            cols = min(tile_size, n - n0)
-            for k0 in range(0, k, tile_size):
-                depth = min(tile_size, k - k0)
-                fma_count += rows * _ceil_div(cols, vector_width) * depth
+    tile_step = index(tile_size)  # Keep the integer-index requirement of range().
+    n_groups = _tiled_lane_groups(n, tile_step, vector_width)
+    k_groups = _tiled_lane_groups(k, tile_step, vector_width)
+    # Tile rows sum to M and tile depths sum to K; only the laned axes round.
+    output_vectors = m * n_groups
 
     lowered_ops = [
         _lowered_operation(
-            name="init_accumulator_vectors", kind="zero", count=zero_count,
+            name="init_accumulator_vectors", kind="zero", count=output_vectors,
             dtype=output.dtype, inputs=[], outputs=["acc[m,n]"], flops=0,
             bytes_read=0, bytes_written=0, target=target,
         ),
         _lowered_operation(
-            name="load_lhs_tiles", kind="load", count=load_lhs_count,
+            name="load_lhs_tiles", kind="load", count=m * k_groups,
             dtype=lhs.dtype, inputs=["lhs[m,k]"], outputs=["lhs_vector"], flops=0,
-            bytes_read=lhs_elements * scalar_bytes, bytes_written=0, target=target,
+            bytes_read=m * k * scalar_bytes, bytes_written=0, target=target,
         ),
         _lowered_operation(
-            name="load_rhs_tiles", kind="load", count=load_rhs_count,
+            name="load_rhs_tiles", kind="load", count=k * n_groups,
             dtype=rhs.dtype, inputs=["rhs[k,n]"], outputs=["rhs_vector"], flops=0,
-            bytes_read=rhs_elements * scalar_bytes, bytes_written=0, target=target,
+            bytes_read=k * n * scalar_bytes, bytes_written=0, target=target,
         ),
         _lowered_operation(
-            name="vector_fma", kind="fma", count=fma_count,
+            name="vector_fma", kind="fma", count=output_vectors * k,
             dtype=output.dtype, inputs=["lhs_vector", "rhs_vector", "acc[m,n]"],
             outputs=["acc[m,n]"], flops=2 * reduction_terms,
             bytes_read=0, bytes_written=0, target=target,
         ),
         _lowered_operation(
-            name="store_output_vectors", kind="store", count=store_count,
+            name="store_output_vectors", kind="store", count=output_vectors,
             dtype=output.dtype, inputs=["acc[m,n]"], outputs=["output[m,n]"], flops=0,
             bytes_read=0, bytes_written=output.nbytes, target=target,
         ),

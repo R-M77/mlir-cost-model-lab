@@ -54,7 +54,7 @@ one scalar operation each under the model's `flops` convention.
 ```bash
 PYTHONPATH=src python -m cost_model --lower-matmul examples/matmul_lowering.json
 PYTHONPATH=src python -m cost_model --lower-matmul \
-  --lowering-mode tiled --tile-size 16 --vector-width 4 \
+  --lowering-mode tiled --tile-size 3 --vector-width 2 \
   examples/matmul_lowering.json
 ```
 
@@ -62,13 +62,16 @@ PYTHONPATH=src python -m cost_model --lower-matmul \
 | --- | ---: | ---: | ---: |
 | High-level matmul | 48 | 104 | 1 graph operation |
 | Scalar reduction | 48 | 224 | 88 |
-| Tiled/vector model | 48 | 104 | 15 |
+| Tiled/vector model | 48 | 104 | 43 |
 
 Scalar lowering reloads both operands per reduction term. Tiled lowering assumes
 **ideal global input reuse**: each input element is read once across all output
 tiles. Its bytes and roofline total therefore equal the high-level model;
-tile/lane choices change instruction-template counts. This does not establish
-cache feasibility, generated machine-code quality, or runtime gains.
+template counts are calculated from full tiles and the tail on each laned axis,
+without enumerating tiles. For example, the four output columns split into tiles
+of three and one, which contribute two and one vector groups per row at width
+two. This does not establish cache feasibility, generated machine-code quality,
+or runtime gains.
 
 ### Emit standalone matmul as MLIR
 
@@ -296,8 +299,8 @@ plan additionally protects graph outputs and accounts for liveness.
 Logical traffic is not measured DRAM traffic. Target ceilings omit latency,
 utilization, caches, scheduling and device-specific instructions. The same
 scalar-work convention is used for all supported dtypes. Inputs should be trusted
-and reasonably sized; extreme numbers and huge tiled workloads are outside the
-robustness coverage described in [privacy guidance](docs/privacy.md).
+and reasonably sized; extreme numeric inputs are outside the robustness
+coverage described in [privacy guidance](docs/privacy.md).
 
 ## License
 
