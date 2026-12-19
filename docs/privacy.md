@@ -57,7 +57,7 @@ right to share them.
 Use this educational tool with trusted, reasonably sized inputs. It is not a
 sandbox or a hardened service for arbitrary uploaded JSON. Extremely large
 integers or extreme floating-point targets can overflow, underflow or produce
-non-finite results; tiled enumeration can be expensive for huge shapes and small
-tiles. Normal fixture coverage does not establish correctness for those cases.
+non-finite results. Tiled lowering counts operations without visiting each
+tile, but the numeric limits still apply.
 Names and paths are not sanitized for display in another application: escape
 them before embedding a report in HTML or other markup.

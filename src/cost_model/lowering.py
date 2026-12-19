@@ -313,52 +313,31 @@ def _tiled_vectorized_representation(
     m, k = lhs.shape
     _, n = rhs.shape
     scalar_bytes = DTYPE_BYTES[lhs.dtype]
-    zero_vectors = zero_scalar_tail = 0
-    load_lhs_scalars = load_rhs_vectors = load_rhs_scalar_tail = 0
-    vector_fmas = scalar_tail_fmas = 0
-    store_vectors = store_scalar_tail = 0
+    # Vector groups restart at each N tile. Count the complete tiles once
+    # and add the final partial tile without carrying lanes across boundaries.
+    full_tiles, remaining_cols = divmod(n, tile_size)
+    vectors_per_tile = tile_size // vector_width
+    vectors_per_row = full_tiles * vectors_per_tile + remaining_cols // vector_width
+    tails_per_row = n - vectors_per_row * vector_width
 
-    for m0 in range(0, m, tile_size):
-        rows = min(tile_size, m - m0)
-        for n0 in range(0, n, tile_size):
-            cols = min(tile_size, n - n0)
-            full_vectors, tail_lanes = divmod(cols, vector_width)
-            zero_vectors += rows * full_vectors
-            zero_scalar_tail += rows * tail_lanes
-            store_vectors += rows * full_vectors
-            store_scalar_tail += rows * tail_lanes
-    for m0 in range(0, m, tile_size):
-        rows = min(tile_size, m - m0)
-        for k0 in range(0, k, tile_size):
-            depth = min(tile_size, k - k0)
-            # One scalar LHS value is loaded for each (m, k) and broadcast
-            # across N lanes; it is reused across all N tiles.
-            load_lhs_scalars += rows * depth
-    for k0 in range(0, k, tile_size):
-        depth = min(tile_size, k - k0)
-        for n0 in range(0, n, tile_size):
-            cols = min(tile_size, n - n0)
-            full_vectors, tail_lanes = divmod(cols, vector_width)
-            load_rhs_vectors += depth * full_vectors
-            load_rhs_scalar_tail += depth * tail_lanes
-    for m0 in range(0, m, tile_size):
-        rows = min(tile_size, m - m0)
-        for n0 in range(0, n, tile_size):
-            cols = min(tile_size, n - n0)
-            full_vectors, tail_lanes = divmod(cols, vector_width)
-            for k0 in range(0, k, tile_size):
-                depth = min(tile_size, k - k0)
-                vector_fmas += rows * full_vectors * depth
-                scalar_tail_fmas += rows * tail_lanes * depth
+    # Under ideal input reuse each LHS scalar and RHS group is loaded once.
+    # Summing rows and reduction depths across their tiles gives M and K.
+    output_vectors = m * vectors_per_row
+    output_scalars = m * tails_per_row
+    load_lhs_scalars = m * k
+    load_rhs_vectors = k * vectors_per_row
+    load_rhs_scalar_tail = k * tails_per_row
+    vector_fmas = k * output_vectors
+    scalar_tail_fmas = k * output_scalars
 
     lowered_ops = [
         _lowered_operation(
-            name="init_accumulator_vectors", kind="zero", count=zero_vectors,
+            name="init_accumulator_vectors", kind="zero", count=output_vectors,
             dtype=output.dtype, inputs=[], outputs=["acc[m,n]"], flops=0,
             bytes_read=0, bytes_written=0, target=target,
         ),
         _lowered_operation(
-            name="init_accumulator_scalar_tail", kind="zero", count=zero_scalar_tail,
+            name="init_accumulator_scalar_tail", kind="zero", count=output_scalars,
             dtype=output.dtype, inputs=[], outputs=["acc[m,n]"], flops=0,
             bytes_read=0, bytes_written=0, target=target,
         ),
@@ -392,15 +371,15 @@ def _tiled_vectorized_representation(
             bytes_read=0, bytes_written=0, target=target,
         ),
         _lowered_operation(
-            name="store_output_vectors", kind="store", count=store_vectors,
+            name="store_output_vectors", kind="store", count=output_vectors,
             dtype=output.dtype, inputs=["acc[m,n]"], outputs=["output[m,n]"], flops=0,
-            bytes_read=0, bytes_written=store_vectors * vector_width * scalar_bytes,
+            bytes_read=0, bytes_written=output_vectors * vector_width * scalar_bytes,
             target=target,
         ),
         _lowered_operation(
-            name="store_output_scalar_tail", kind="store", count=store_scalar_tail,
+            name="store_output_scalar_tail", kind="store", count=output_scalars,
             dtype=output.dtype, inputs=["acc[m,n]"], outputs=["output[m,n]"], flops=0,
-            bytes_read=0, bytes_written=store_scalar_tail * scalar_bytes, target=target,
+            bytes_read=0, bytes_written=output_scalars * scalar_bytes, target=target,
         ),
     ]
     representation = {

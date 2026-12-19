@@ -30,7 +30,7 @@ def _fixture_payload() -> dict[str, Any]:
     return json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
 
 
-def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+def _run_cli(*args: str, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
     env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")}
     return subprocess.run(
         [sys.executable, "-m", "cost_model", *args],
@@ -39,6 +39,7 @@ def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
         check=False,
         cwd=REPO_ROOT,
         env=env,
+        timeout=timeout,
     )
 
 
@@ -246,6 +247,52 @@ def _shaped_payload(m: int, k: int, n: int) -> dict[str, Any]:
 
 def _tiled_counts(report: dict[str, Any]) -> dict[str, int]:
     return {op["name"]: op["count"] for op in report["after"]["ops"]}
+
+
+@pytest.mark.parametrize("tile_size", [1, 3, 5, 8])
+@pytest.mark.parametrize("width", [1, 2, 4, 9])
+def test_tiled_counts_match_explicit_lane_groups(tile_size: int, width: int) -> None:
+    m, k = 3, 7
+    for n in range(1, 2 * tile_size + 2):
+        # Walk each tile independently, issuing scalar operations for its tail.
+        vectors = scalars = 0
+        for start in range(0, n, tile_size):
+            stop = min(start + tile_size, n)
+            for lane in range(start, stop, width):
+                if lane + width <= stop:
+                    vectors += 1
+                else:
+                    scalars += stop - lane
+        report = compare_matmul_lowering(
+            _shaped_payload(m, k, n), mode="tiled", tile_size=tile_size, vector_width=width
+        )
+        assert _tiled_counts(report) == {
+            "init_accumulator_vectors": m * vectors,
+            "init_accumulator_scalar_tail": m * scalars,
+            "load_lhs_scalars": m * k,
+            "load_rhs_vectors": k * vectors,
+            "load_rhs_scalar_tail": k * scalars,
+            "vector_fma": m * k * vectors,
+            "scalar_tail_fma": m * k * scalars,
+            "store_output_vectors": m * vectors,
+            "store_output_scalar_tail": m * scalars,
+        }
+
+
+def test_tiled_large_grid_counts_without_visiting_each_tile(tmp_path: Path) -> None:
+    # A timeout bounds the regression if a per-tile loop is reintroduced.
+    graph_path = tmp_path / "large.json"
+    graph_path.write_text(json.dumps(_shaped_payload(5000, 5000, 5004)), encoding="utf-8")
+    result = _run_cli(
+        "--lower-matmul", "--lowering-mode", "tiled", "--tile-size", "5",
+        "--vector-width", "4", "--compact", str(graph_path), timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["after"]["representation"]["tile_grid"] == {"m": 1000, "n": 1001, "k": 1000}
+    counts = _tiled_counts(report)
+    assert counts["vector_fma"] == 5000 * 5000 * 1001
+    assert counts["scalar_tail_fma"] == 5000 * 5000 * 1000
 
 
 def test_tiled_n_axis_vectors_and_scalar_tails_have_exact_counts_and_traffic() -> None:

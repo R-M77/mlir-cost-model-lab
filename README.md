@@ -209,6 +209,25 @@ separate vector and scalar-tail templates, including zero-count categories.
 Cache feasibility, alignment, register pressure, instruction scheduling, and
 generated machine-code quality are not modeled.
 
+The estimator counts complete N tiles and the final partial tile separately.
+For example, with 13 columns, tile size 5 and vector width 4, each row
+splits into 5, 5 and 3 columns. The first two tiles each need one vector
+store and one scalar store. The final tile needs three scalar stores.
+Counting these groups takes a fixed number of integer operations regardless
+of the number of tiles.
+
+To time report generation on a larger synthetic shape, run this after
+installing the package from the checkout. The example models a grid of
+103 × 104 × 103 tiles. It allocates no matrices and runs no matrix kernel.
+
+```sh
+python -m timeit -v -r 7 -n 5 \
+  -s 'import json, pathlib; from cost_model import compare_matmul_lowering' \
+  -s 'g = json.loads(pathlib.Path("examples/matmul_lowering.json").read_text())' \
+  -s 'g["inputs"]["lhs"]["shape"] = [513, 515]; g["inputs"]["rhs"]["shape"] = [515, 517]' \
+  'compare_matmul_lowering(g, mode="tiled", tile_size=5, vector_width=4)'
+```
+
 ### Emit typed graph IR
 
 After installation, inspect the complete example as a typed textual artifact:
@@ -430,7 +449,7 @@ Logical traffic counts stored operands, not materialized broadcast copies or
 measured DRAM traffic. Target ceilings omit latency, utilization, caches,
 scheduling and device-specific instructions. The same scalar-work convention is
 used for all supported dtypes. Inputs should be trusted and reasonably sized;
-extreme numbers and huge tiled workloads are outside the robustness coverage
+extreme numeric inputs are outside the robustness coverage
 described in [privacy guidance](docs/privacy.md).
 
 ## License
