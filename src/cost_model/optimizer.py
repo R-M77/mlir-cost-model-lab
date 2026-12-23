@@ -12,7 +12,6 @@ from typing import Any
 
 from .estimator import (
     ELEMENTWISE_OPS,
-    _estimate_operations,
     _intensity,
     _roofline_metrics,
     _target_report,
@@ -39,8 +38,8 @@ def _legality_scope_report() -> dict[str, Any]:
     }
 
 
-def _validate_optimization_outputs(graph: Graph) -> None:
-    """Check direct Graph output roots without normalizing or mutating them."""
+def _validate_optimization_outputs(graph: Graph) -> set[str]:
+    """Validate output roots and index them for fusion eligibility checks."""
     outputs = getattr(graph, "outputs", None)
     if not isinstance(outputs, (tuple, list)) or not outputs:
         raise GraphValidationError("graph outputs must be a non-empty tuple or list")
@@ -53,6 +52,7 @@ def _validate_optimization_outputs(graph: Graph) -> None:
         if name not in graph.values:
             raise GraphValidationError(f"unknown graph output value {name!r}")
         seen.add(name)
+    return seen
 
 
 def _live_operation_names(graph: Graph) -> set[str]:
@@ -67,7 +67,7 @@ def _live_operation_names(graph: Graph) -> set[str]:
 
 
 def _applied_fusions(
-    graph: Graph, live_names: set[str]
+    graph: Graph, live_names: set[str], output_names: set[str]
 ) -> list[dict[str, Any]]:
     consumers: Counter[str] = Counter(
         input_name
@@ -82,7 +82,7 @@ def _applied_fusions(
             continue
         if producer.kind not in ELEMENTWISE_OPS or consumer.kind not in ELEMENTWISE_OPS:
             continue
-        if intermediate in graph.outputs:
+        if intermediate in output_names:
             continue
         if intermediate not in consumer.inputs or consumers[intermediate] != 1:
             continue
@@ -100,12 +100,10 @@ def _applied_fusions(
 
 def _optimized_operations(
     graph: Graph,
+    baseline_ops: list[dict[str, Any]],
     live_names: set[str],
     fusions: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    baseline_by_name = {
-        operation["name"]: operation for operation in _estimate_operations(graph)
-    }
     read_avoided: Counter[str] = Counter()
     write_avoided: Counter[str] = Counter()
     for fusion in fusions:
@@ -114,12 +112,16 @@ def _optimized_operations(
         write_avoided[fusion["producer"]] += intermediate_bytes
 
     optimized: list[dict[str, Any]] = []
-    for operation in graph.operations:
-        if operation.name not in live_names:
+    for source in baseline_ops:
+        name = source["name"]
+        if name not in live_names:
             continue
-        report = dict(baseline_by_name[operation.name])
-        report["bytes_read"] -= read_avoided[operation.name]
-        report["bytes_written"] -= write_avoided[operation.name]
+        # Keep the two reports independently editable. Roofline is rebuilt below.
+        report = source.copy()
+        for field in ("inputs", "outputs", "shape"):
+            report[field] = source[field].copy()
+        report["bytes_read"] -= read_avoided[name]
+        report["bytes_written"] -= write_avoided[name]
         report["arithmetic_intensity"] = _intensity(
             report["flops"], report["bytes_read"], report["bytes_written"]
         )
@@ -168,15 +170,15 @@ def optimize_graph(graph: Graph) -> dict[str, Any]:
     elementwise vocabulary.  No runtime execution or IR rewrite is performed.
     """
     baseline = estimate_graph(graph)
-    _validate_optimization_outputs(graph)
+    output_names = _validate_optimization_outputs(graph)
     live_names = _live_operation_names(graph)
     dead_operations = [
         operation.name
         for operation in graph.operations
         if operation.name not in live_names
     ]
-    fusions = _applied_fusions(graph, live_names)
-    operations = _optimized_operations(graph, live_names, fusions)
+    fusions = _applied_fusions(graph, live_names, output_names)
+    operations = _optimized_operations(graph, baseline["ops"], live_names, fusions)
 
     total_flops = sum(operation["flops"] for operation in operations)
     total_bytes_read = sum(operation["bytes_read"] for operation in operations)

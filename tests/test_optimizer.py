@@ -144,6 +144,30 @@ def test_direct_optimizer_validates_outputs_without_mutation(
     assert graph.outputs is outputs
 
 
+def test_optimized_operations_do_not_share_mutable_baseline_fields() -> None:
+    report = optimize_graph(parse_graph(EXAMPLE_GRAPH))
+    before = deepcopy(report["baseline"])
+    for op in report["optimized"]["ops"]:
+        for field in ("inputs", "outputs", "shape", "roofline"):
+            op[field].clear()
+    assert report["baseline"] == before
+
+
+def test_interleaved_outputs_preserve_order_and_block_only_their_own_fusions() -> None:
+    ops = [
+        {"name": f"r{i}", "op": "relu", "inputs": ["x" if i == 1 else f"v{i-1}"],
+         "outputs": [f"v{i}"]}
+        for i in range(1, 13)
+    ]
+    outputs = ["v12", "v6", "v2", "v8", "v10", "v4"]
+    plan = optimize_graph(parse_graph(_graph(ops, outputs)))["optimized"]
+    assert plan["graph_outputs"] == outputs
+    assert [pair["intermediate"] for pair in plan["applied_fusions"]] == [
+        "v1", "v3", "v5", "v7", "v9", "v11"
+    ]
+    assert plan["bytes_avoided"] == 6 * 2 * 2 * 4
+
+
 def test_graph_output_intermediate_is_not_fused() -> None:
     payload = _graph(
         [

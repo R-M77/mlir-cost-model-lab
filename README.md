@@ -402,6 +402,20 @@ The batch includes one compute-bound matmul and one memory-bound ReLU. These are
 model regression fixtures. CI runs the tests, exact fixture comparison, and budget
 gate on Python 3.11 and 3.12.
 
+### Measure optimizer planning time
+
+After installation, run `python benchmarks/optimizer_scaling.py` from the
+repository root. The script builds synthetic chains of 1,000 to 8,000 ReLUs.
+One variant returns only the final tensor. The other returns every second
+tensor, so the planner must protect many intermediate values from fusion.
+Both variants keep every operation live.
+
+The CSV shows the median of seven calls to `optimize_graph` after one warmup
+and checks the number of legal fusions on every run. Timing covers baseline
+estimation and plan construction, excluding graph parsing and JSON encoding.
+Use the same interpreter and machine when comparing revisions. These are
+host-side Python timings. The script never executes a tensor kernel.
+
 ## Design and scope
 
 The parser processes operations in source order, so an operation can only use an
