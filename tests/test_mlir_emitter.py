@@ -10,6 +10,7 @@ import pytest
 
 from cost_model import (
     Graph,
+    GraphValidationError,
     MatmulMlirEmissionError,
     Operation,
     Tensor,
@@ -23,10 +24,16 @@ RANK2_FIXTURE = REPO_ROOT / "examples" / "matmul_lowering.json"
 RANK3_FIXTURE = REPO_ROOT / "examples" / "rank3_matmul.json"
 SHARED_RHS_FIXTURE = REPO_ROOT / "examples" / "shared_rhs_matmul.json"
 EPILOGUE_FIXTURE = REPO_ROOT / "examples" / "matmul_bias_relu.json"
+SINGLETON_COLUMN_BIAS_FIXTURE = REPO_ROOT / "examples" / "matmul_singleton_column_bias.json"
 FUSED_ABIS = [
     pytest.param((), id="tensor"),
     pytest.param(("--destination-buffer",), id="destination"),
     pytest.param(("--destination-buffer", "--emit-c-interface"), id="c-interface"),
+    pytest.param(("--destination-buffer", "--strided-destination"), id="strided-destination"),
+    pytest.param(
+        ("--destination-buffer", "--strided-destination", "--emit-c-interface"),
+        id="strided-c-interface",
+    ),
 ]
 
 
@@ -402,6 +409,40 @@ def test_cli_emits_fused_bias_relu_epilogue() -> None:
 """
 
 
+@pytest.mark.parametrize("abi_flags", FUSED_ABIS)
+def test_cli_emits_fused_singleton_column_bias(abi_flags: tuple[str, ...]) -> None:
+    flags = ("--emit-mlir", "--fuse-bias-relu", *abi_flags)
+    result = _run_cli(*flags, SINGLETON_COLUMN_BIAS_FIXTURE)
+    rank_one = _run_cli(*flags, EPILOGUE_FIXTURE)
+
+    assert result.returncode == 0, result.stderr
+    assert rank_one.returncode == 0, rank_one.stderr
+    assert result.stderr == rank_one.stderr == ""
+    container = "memref" if "--destination-buffer" in abi_flags else "tensor"
+    assert result.stdout == rank_one.stdout.replace(
+        f"{container}<4xf32>", f"{container}<1x4xf32>"
+    ).replace("affine_map<(m, n) -> (n)>", "affine_map<(m, n) -> (0, n)>")
+
+
+@pytest.mark.parametrize("abi_flags", FUSED_ABIS)
+@pytest.mark.parametrize(
+    "source", [EPILOGUE_FIXTURE, SINGLETON_COLUMN_BIAS_FIXTURE], ids=["rank-one", "rank-two"]
+)
+def test_cli_rejects_bias_first_fused_add(
+    tmp_path: Path, source: Path, abi_flags: tuple[str, ...]
+) -> None:
+    payload = json.loads(source.read_text(encoding="utf-8"))
+    payload["ops"][1]["inputs"] = ["bias", "product"]
+    fixture = tmp_path / "bias-first.json"
+    fixture.write_text(json.dumps(payload), encoding="utf-8")
+
+    result = _run_cli("--emit-mlir", "--fuse-bias-relu", *abi_flags, fixture)
+
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert result.stderr == "error: fused epilogue requires add(matmul result, bias) followed by relu\n"
+
+
 def test_cli_emits_fused_bias_relu_into_destination_buffer() -> None:
     result = _run_cli("--emit-mlir", "--fuse-bias-relu", "--destination-buffer", EPILOGUE_FIXTURE)
 
@@ -641,11 +682,15 @@ def test_cli_destination_buffer_requires_full_flag(prefix: str) -> None:
     assert result.stderr.splitlines()[-1].endswith(f"error: unrecognized arguments: {prefix}")
 
 
+FUSED_BIAS_SHAPE_ERROR = "fused epilogue requires an exact bias shape [N] or [1, N] matching RHS columns"
 FUSED_EPILOGUE_ERRORS = {
-    "singleton-bias": "fused epilogue requires an exact rank-1 bias shape [N] matching RHS columns",
-    "rank-two-bias": "fused epilogue requires an exact rank-1 bias shape [N] matching RHS columns",
+    "singleton-vector-bias": FUSED_BIAS_SHAPE_ERROR,
+    "singleton-cell-bias": FUSED_BIAS_SHAPE_ERROR,
+    "row-varying-bias": FUSED_BIAS_SHAPE_ERROR,
+    "column-vector-bias": FUSED_BIAS_SHAPE_ERROR,
+    "rank-three-bias": FUSED_BIAS_SHAPE_ERROR,
     "incompatible-bias": "add inputs cannot be broadcast together",
-    "swapped-add": "fused epilogue requires add(matmul result, bias) followed by relu",
+    "incompatible-singleton-row-bias": "add inputs cannot be broadcast together",
     "bypassed-add": "fused epilogue requires add(matmul result, bias) followed by relu",
     "extra-output": "fused epilogue requires the relu result as the only output",
     "wrong-op": "fused epilogue requires exactly matmul, add, and relu in order",
@@ -664,14 +709,20 @@ def test_cli_rejects_unsupported_fused_epilogue(
 ) -> None:
     payload = json.loads(EPILOGUE_FIXTURE.read_text(encoding="utf-8"))
     match case:
-        case "singleton-bias":
+        case "singleton-vector-bias":
             payload["inputs"]["bias"]["shape"] = [1]
-        case "rank-two-bias":
-            payload["inputs"]["bias"]["shape"] = [1, 4]
+        case "singleton-cell-bias":
+            payload["inputs"]["bias"]["shape"] = [1, 1]
+        case "row-varying-bias":
+            payload["inputs"]["bias"]["shape"] = [2, 4]
+        case "column-vector-bias":
+            payload["inputs"]["bias"]["shape"] = [2, 1]
+        case "rank-three-bias":
+            payload["inputs"]["bias"]["shape"] = [1, 1, 4]
         case "incompatible-bias":
             payload["inputs"]["bias"]["shape"] = [5]
-        case "swapped-add":
-            payload["ops"][1]["inputs"].reverse()
+        case "incompatible-singleton-row-bias":
+            payload["inputs"]["bias"]["shape"] = [1, 5]
         case "bypassed-add":
             payload["ops"][2]["inputs"] = ["product"]
         case "extra-output":
@@ -700,6 +751,38 @@ def test_cli_rejects_unsupported_fused_epilogue(
     assert result.returncode == 2
     assert result.stdout == ""
     assert result.stderr == f"error: {FUSED_EPILOGUE_ERRORS[case]}\n"
+
+
+def test_fused_epilogue_api_keeps_validation_precedence() -> None:
+    payload = json.loads(SINGLETON_COLUMN_BIAS_FIXTURE.read_text(encoding="utf-8"))
+    bias = payload["inputs"]["bias"]
+    bias.update(shape=[1, 5], dtype="f16")
+    payload["ops"][1]["inputs"] = ["bias", "product"]
+
+    with pytest.raises(GraphValidationError, match="^add inputs must have the same dtype$") as exc:
+        emit_matmul_bias_relu_mlir(payload)
+    assert type(exc.value) is GraphValidationError
+
+    for tensor in payload["inputs"].values():
+        tensor["dtype"] = "f16"
+    with pytest.raises(GraphValidationError, match="^add inputs cannot be broadcast together$") as exc:
+        emit_matmul_bias_relu_mlir(payload)
+    assert type(exc.value) is GraphValidationError
+
+    bias["shape"] = [2, 4]
+    with pytest.raises(MatmulMlirEmissionError) as exc:
+        emit_matmul_bias_relu_mlir(payload)
+    assert str(exc.value) == "fused epilogue requires add(matmul result, bias) followed by relu"
+
+    payload["ops"][1]["inputs"] = ["product", "bias"]
+    with pytest.raises(MatmulMlirEmissionError, match="^fused epilogue only supports f32 tensors$"):
+        emit_matmul_bias_relu_mlir(payload)
+
+    for tensor in payload["inputs"].values():
+        tensor["dtype"] = "f32"
+    with pytest.raises(MatmulMlirEmissionError) as exc:
+        emit_matmul_bias_relu_mlir(payload)
+    assert str(exc.value) == FUSED_BIAS_SHAPE_ERROR
 
 
 def test_cli_rejects_multi_operation_graph() -> None:

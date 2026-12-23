@@ -272,12 +272,14 @@ def test_fused_bias_relu_c_interface_native(tmp_path: Path, strided_destination:
         )
 
 
-def _emit_fused_bias_relu(cwd: Path, *, destination_buffer: bool) -> str:
+def _emit_fused_bias_relu(
+    cwd: Path, *, destination_buffer: bool, fixture: str = "matmul_bias_relu.json"
+) -> str:
     options = ["--destination-buffer"] if destination_buffer else []
     return _run(
         [
             sys.executable, "-m", "cost_model", "--emit-mlir", "--fuse-bias-relu", *options,
-            REPO_ROOT / "examples" / "matmul_bias_relu.json",
+            REPO_ROOT / "examples" / fixture,
         ],
         cwd=cwd,
         env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")},
@@ -310,11 +312,13 @@ def _dot_f32(row: tuple[float, ...], column: tuple[float, ...], initial: float =
     "expected_mismatches",
     [pytest.param(0, id="reference"), pytest.param(2, id="same-sum-wrong-oracle")],
 )
+@pytest.mark.parametrize("singleton_bias", [False, True], ids=["rank-one-bias", "rank-two-bias"])
 def test_fused_bias_relu_cpu_execution(
-    tmp_path: Path, expected_mismatches: int, destination_buffer: bool
+    tmp_path: Path, expected_mismatches: int, destination_buffer: bool, singleton_bias: bool
 ) -> None:
     opt, runner = _llvm19_tools(tmp_path)
-    emitted = _emit_fused_bias_relu(tmp_path, destination_buffer=destination_buffer)
+    fixture = "matmul_singleton_column_bias.json" if singleton_bias else "matmul_bias_relu.json"
+    emitted = _emit_fused_bias_relu(tmp_path, destination_buffer=destination_buffer, fixture=fixture)
     lhs = ((1.0, -1.0, 0.5), (-1.0, 1.0, 2.0))
     rhs = (
         (16777216.0, -2.0, 0.0, 3.0),
@@ -340,10 +344,11 @@ def test_fused_bias_relu_cpu_execution(
         assert sum(expected) == original_sum
 
     container = "memref" if destination_buffer else "tensor"
+    bias_shape = "1x4" if singleton_bias else "4"
     inputs = (
         ("lhs", f"{container}<2x3xf32>", lhs),
         ("rhs", f"{container}<3x4xf32>", rhs),
-        ("bias", f"{container}<4xf32>", bias),
+        ("bias", f"{container}<{bias_shape}xf32>", (bias,) if singleton_bias else bias),
     )
     input_types = ", ".join(type_ for _, type_, _ in inputs)
     result_type = f"{container}<2x4xf32>"

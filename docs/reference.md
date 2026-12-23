@@ -215,27 +215,30 @@ From the repository root in an activated virtual environment:
 ```bash
 python -m pip install -e '.[test]'
 python -m cost_model --emit-mlir --fuse-bias-relu examples/matmul_bias_relu.json
+python -m cost_model --emit-mlir --fuse-bias-relu examples/matmul_singleton_column_bias.json
 ```
 
 `--fuse-bias-relu` requires `--emit-mlir` and is incompatible with
 `--flatten-shared-rhs`. The Python API is `emit_matmul_bias_relu_mlir(payload)`.
 It accepts exactly three distinct `f32` graph inputs: `[M, K]`, `[K, N]`, and
-a rank-1 `[N]` column bias, all with static positive signed 64-bit dimensions.
-The same dense byte limit applies to all three inputs and inferred results.
-The three operations must be `matmul`, `add(product, bias)`, and `relu(add_result)`
-in that order, with the ReLU result as the only graph output. No other bias
-broadcast or graph pattern is accepted. For unsupported graphs the CLI exits
-with status `2`, a diagnostic on stderr, and empty stdout. Analysis and lowering
-are unchanged.
+a column bias of shape `[N]` or `[1, N]`, all with static positive signed 64-bit
+dimensions. The same dense byte limit applies to all three inputs and inferred
+results. The three operations must be `matmul`, `add(product, bias)`, and
+`relu(add_result)` in that order, with the ReLU result as the only graph output.
+`add(bias, product)` is rejected for both bias ranks. No other bias broadcast
+or graph pattern is accepted. For unsupported graphs the CLI exits with status
+`2`, a diagnostic on stderr, and empty stdout. Analysis and lowering are
+unchanged.
 
 `@matmul_bias_relu` runs a zero-initialized `linalg.matmul`, then one separate
 `linalg.generic` with parallel row and column iterators. The bias is its only
-`ins` operand, indexed by column; the matmul result is its `outs` operand,
-indexed by row and column. The region reads the previous destination element,
-adds bias after the reduction with `arith.addf`, and applies `arith.maximumf`
-against positive zero (which propagates NaNs). Because only the ReLU result is
-exported, no separate destination tensor is needed. This is epilogue fusion,
-not fusion into the matmul reduction.
+`ins` operand and retains its original rank: `(m, n) -> (n)` for `tensor<Nxf32>`
+and `(m, n) -> (0, n)` for `tensor<1xNxf32>`. The matmul result is its `outs`
+operand, indexed by row and column. The region reads the previous destination
+element, adds bias after the reduction with `arith.addf`, and applies
+`arith.maximumf` against positive zero (which propagates NaNs). Because only the
+ReLU result is exported, no separate destination tensor is needed. This is
+epilogue fusion, not fusion into the matmul reduction.
 
 With `MLIR_LLVM19_BIN` pointing to the LLVM 19 `bin` directory, run:
 
@@ -254,27 +257,32 @@ general memory guarantee.
 
 Use the full `--destination-buffer` flag with both `--emit-mlir` and
 `--fuse-bias-relu`, or pass `destination_buffer=True` to
-`emit_matmul_bias_relu_mlir(payload)`. The default is `False`; graph validation
-and the tensor-returning ABI are unchanged. The opt-in ABI, in MLIR type
-notation (`M`, `K`, and `N` are static dimensions), is:
+`emit_matmul_bias_relu_mlir(payload)`. The default is `False`; enabling it
+keeps the same graph validation as tensor emission. The opt-in ABI, in MLIR
+type notation (`M`, `K`, and `N` are static dimensions), is:
 
 ```text
 matmul_bias_relu_into(memref<MxKxf32>, memref<KxNxf32>, memref<Nxf32>, memref<MxNxf32>) -> void
+matmul_bias_relu_into(memref<MxKxf32>, memref<KxNxf32>, memref<1xNxf32>, memref<MxNxf32>) -> void
 ```
 
-The arguments are LHS, RHS, column bias, and destination, in that order. All
-have dense identity layout. The caller must supply a writable destination of
-the required shape, with storage disjoint from every input, and retain
-ownership of it. There is no runtime alias check. The function zero-fills the
-destination, accumulates the matmul into it, then applies the same
-post-reduction column bias and ReLU in place. With the LLVM 19.1.7 pass above,
-the standalone destination-buffer example has zero `memref.alloc` and zero
-`memref.copy` operations; this excludes caller storage and is not a performance
-claim.
+The arguments are LHS, RHS, column bias, and destination, in that order. Only
+the bias argument type changes with the bias rank. With `--emit-c-interface`,
+the caller passes a pointer to a rank-1 memref descriptor for `[N]` or a
+rank-2 descriptor for `[1, N]`; LHS, RHS, and destination descriptors are
+unchanged. By default, all memrefs have dense identity layout. The caller must
+supply a writable destination of the required shape, with storage disjoint
+from every input, and retain ownership of it. There is no runtime alias check.
+The function zero-fills the destination, accumulates the matmul into it, then
+applies the same post-reduction column bias and ReLU in place. With the LLVM
+19.1.7 pass above, the standalone destination-buffer example has zero
+`memref.alloc` and zero `memref.copy` operations; this excludes caller storage
+and is not a performance claim.
 
 The opt-in LLVM 19 CPU tests check all 16 outputs for each batched form and all
-8 for each dense bias/ReLU ABI against independent Python references. Each
-test detects two incorrect expected values even when their sum is unchanged.
+8 for each fused form, with both bias ranks in tensor and dense destination
+modes, against independent Python references. Each test detects two incorrect
+expected values even when their sum is unchanged.
 See the [README](../README.md#verify-the-emitted-mlir-on-a-cpu) for how to run them.
 
 ## Matmul lowering exercise

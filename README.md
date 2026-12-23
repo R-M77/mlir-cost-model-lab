@@ -110,16 +110,21 @@ From the repository root in an activated virtual environment:
 ```bash
 python -m pip install -e '.[test]'
 python -m cost_model --emit-mlir --fuse-bias-relu examples/matmul_bias_relu.json
+python -m cost_model --emit-mlir --fuse-bias-relu examples/matmul_singleton_column_bias.json
 ```
 
 The flag requires `--emit-mlir` and cannot be combined with `--flatten-shared-rhs`.
 It accepts only a static `f32` rank-2 matmul with two distinct matrix inputs and
-a third input that is exactly a rank-1 bias of length `N` (the RHS column count).
-The graph must be `matmul → add(product, bias) → relu`, with only the ReLU result
-as output. Without this flag, the standalone emitter still rejects this graph.
+a third input that is exactly a column bias of shape `[N]` or `[1, N]`, where
+`N` is the RHS column count. No other bias broadcast is supported. The graph
+must be `matmul → add(product, bias) → relu`, with only the ReLU result as output;
+`add(bias, product)` is rejected for both bias ranks. Without this flag, the
+standalone emitter still rejects these graphs.
 
 The module zero-initializes the matmul accumulation, then adds the per-column
 bias and applies ReLU in one separate `linalg.generic` over rows and columns.
+The bias keeps its original rank: the epilogue reads `bias[n]` for `[N]` and
+`bias[0, n]` for `[1, N]`, without flattening either input.
 The epilogue uses the matmul result as its destination instead of creating a
 second `tensor.empty`; only the final ReLU result is returned. This fuses only
 the epilogue, not the whole kernel.
@@ -183,10 +188,11 @@ MLIR_LLVM19_BIN=/path/to/llvm-19/bin python -m pytest -q tests/test_mlir_cpu_exe
 ```
 
 The runner tests check all results against independent Python references: 16
-elements for each batched form and 8 for each fused form. Each check detects
-two deliberately incorrect values even when the sum is unchanged. The epilogue
-fixture checks both clamped and positive outputs and includes a cancellation case
-that distinguishes post-reduction bias from seeding the accumulator with bias.
+elements for each batched form and 8 for each fused form, with both bias ranks
+in tensor and dense destination modes. Each check detects two deliberately
+incorrect values even when the sum is unchanged. The fused cases check both
+clamped and positive outputs and include a cancellation case that distinguishes
+post-reduction bias from seeding the accumulator with bias.
 The destination-buffer harness pre-fills the caller's buffer with nonzero data.
 With `MLIR_LLVM19_BIN` unset, pytest skips the runner cases; an explicitly
 configured but unusable toolchain fails.
@@ -215,17 +221,19 @@ The opt-in test needs working LLVM 19 `mlir-opt`, `mlir-translate`, and `llc`,
 plus a C11 compiler/linker (`cc` on `PATH`) for a 64-bit native target. It lowers
 the installed CLI's output, links the object with
 `tests/fixtures/matmul_bias_relu_c_interface.c`, and runs the executable. The
-caller passes pointers to rank-2, rank-2, rank-1, and rank-2 memref descriptors,
-in that order, with `intptr_t` metadata. The inputs and default destination
-have zero offsets and dense row-major strides. With `--strided-destination`,
-the destination descriptor instead carries the offset and row stride described
-above. The documented LLVM 19 lowering uses `i64` for descriptor offsets,
-sizes, and strides, so the fixture rejects targets with non-64-bit `intptr_t` at
-compile time. The fixture verifies all eight outputs in nonzero-initialized,
-non-overlapping destinations, checks every prefix, row-gap, and suffix slot
-for two padded layouts, and verifies that a wrong expected cell makes the
-executable exit with status `1`. This is an opt-in native correctness check
-for the static `f32` example and the documented LLVM 19 toolchain.
+caller passes pointers to rank-2 LHS, rank-2 RHS, bias, and rank-2 destination
+memref descriptors, in that order, with `intptr_t` metadata. The bias descriptor
+is rank 1 for `[N]` (as in this C test fixture) and rank 2 for `[1, N]`. The
+inputs and default destination have zero offsets and dense row-major strides.
+With `--strided-destination`, the destination descriptor instead carries the
+offset and row stride described above. The documented LLVM 19 lowering uses
+`i64` for descriptor offsets, sizes, and strides, so the fixture rejects
+targets with non-64-bit `intptr_t` at compile time. The fixture verifies all
+eight outputs in nonzero-initialized, non-overlapping destinations, checks
+every prefix, row-gap, and suffix slot for two padded layouts, and verifies
+that a wrong expected cell makes the executable exit with status `1`. This is
+an opt-in native correctness check for the static `f32` example and the
+documented LLVM 19 toolchain.
 
 ## Run tests and regression gates
 

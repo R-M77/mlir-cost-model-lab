@@ -188,9 +188,10 @@ def emit_matmul_bias_relu_mlir(
     lhs, rhs, bias = (graph.inputs[name] for name in (lhs_name, rhs_name, bias_name))
     if any(tensor.dtype != "f32" for tensor in (lhs, rhs, bias)):
         raise MatmulMlirEmissionError("fused epilogue only supports f32 tensors")
-    if bias.shape != (rhs.shape[1],):
+    columns = rhs.shape[1]
+    if bias.shape not in ((columns,), (1, columns)):
         raise MatmulMlirEmissionError(
-            "fused epilogue requires an exact rank-1 bias shape [N] matching RHS columns"
+            "fused epilogue requires an exact bias shape [N] or [1, N] matching RHS columns"
         )
     if any(dim >= 2**63 for tensor in (lhs, rhs, bias) for dim in tensor.shape):
         raise MatmulMlirEmissionError("fused epilogue requires positive signed 64-bit shape dimensions")
@@ -209,9 +210,10 @@ def emit_matmul_bias_relu_mlir(
     arguments = f"%lhs: {lhs_type}, %rhs: {rhs_type}, %bias: {bias_type}"
     matmul_inputs = f"ins(%lhs, %rhs : {lhs_type}, {rhs_type})"
     epilogue_dest = "%dest" if destination_buffer else "%product"
+    bias_indices = "n" if len(bias.shape) == 1 else "0, n"
     epilogue = (
         "linalg.generic {\n"
-        "      indexing_maps = [affine_map<(m, n) -> (n)>, affine_map<(m, n) -> (m, n)>],\n"
+        f"      indexing_maps = [affine_map<(m, n) -> ({bias_indices})>, affine_map<(m, n) -> (m, n)>],\n"
         '      iterator_types = ["parallel", "parallel"]\n'
         f"    }} ins(%bias : {bias_type}) outs({epilogue_dest} : {result_type}) {{\n"
         "    ^bb0(%column_bias: f32, %value: f32):\n"
